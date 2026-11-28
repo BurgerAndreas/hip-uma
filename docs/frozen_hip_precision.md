@@ -292,4 +292,35 @@ Metrics use mass-weighted, Eckart-projected Hessians.
 | `fp16-edge`, k = 0, `--tf32-scope head-fp32` | 0.0181 | 0.870 | 0.00122 | 0.30 |
 
 These fine-tunes ran with the evaluation trainer (`hipeval/finetune_sub.py`), which applies the same `enable_edge_precision` code.
-`train.py` did not run end to end with `--radial-fp32-layers`.
+The end-to-end test of `train.py` is in the next section.
+
+## Launcher default and end-to-end test (2026-11-28)
+
+`scripts/train_frozen_hip_segment.sh` now selects `HEAD_PRECISION=fp16-edge` with its required kernels for heads on complete graphs.
+`train.py` ran end to end through the launcher on 16 training shards (6,337 samples, 12 to 45 atoms, A100 80 GB, torch 2.8.0+cu128, 300 updates, same data order):
+
+| Head | Block RMSE at update 100 / 200 / 300 | Steady s/update | Result |
+| --- | --- | ---: | --- |
+| `fp16-edge`, 2 FP32 radial layers, not compiled | 2.0463 / 1.1455 / 0.9963 | 0.052 | pass |
+| Same, stopped at update 153 and resumed | 2.0463 / 1.0746 / 0.9971 | 0.052 | pass |
+| FP32, compiled | 2.0463 / 1.1836 / 0.9920 | 0.054 | pass |
+| `fp16-edge` resumed with `RADIAL_FP32_LAYERS=0` | | | stops: "Resume requires the same radial precision" |
+| `fp16-edge` with `--compile-head` (0, 2 or 3 FP32 radial layers; 1 or 2 head layers) | | | CUDA illegal memory access in the first backward pass |
+| `fp16-edge` with a 12 Å message and 20 Å readout cut-off | | | nonfinite gradients |
+
+Rules that follow:
+
+- The launcher passes `--compile-head` only for the FP32 head (`COMPILE_HEAD=1` forces it).
+- A head with a message or readout cut-off keeps the FP32 head. `train.py` rejects `fp16-edge` with a cut-off.
+- `TF32_SCOPE` selects the TF32 scope in the launcher.
+
+The size- and charge-invariant head (`HEAD_LAYERS=2`, `HEAD_WIDTH_MULTIPLIER=2`, 12 Å and 20 Å cut-offs, structural sum rule, bounded charge and spin input) ran 300 updates on the same data:
+
+| TF32 scope | Compiled | Block RMSE at update 100 / 200 / 300 | Steady s/update |
+| --- | --- | --- | ---: |
+| `head-fp32` | yes | 1.3514 / 0.6586 / 0.5712 | 0.193 |
+| `head-fp32` | no | 1.3514 / 0.6668 / 0.5402 | 0.219 |
+| `scoped` | no | 1.3514 / 0.6555 / 0.5792 | 0.167 |
+| `full` | no | 1.3520 / 0.6402 / 0.6406 | 0.137 |
+
+The two `head-fp32` rows use the same arithmetic and differ by 5% at update 300, so these short runs do not rank the scopes by accuracy.

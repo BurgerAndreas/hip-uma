@@ -93,6 +93,27 @@ cancel_successor() {
 }
 queue_successor || true
 
+# Default precision since 2026-11-28: FP16 edge kernels with the first two radial
+# MLP layers in FP32 (trainer default) and the kernels that mode needs. Matched
+# fine-tunes follow FP32 at a quarter of the step time (docs/frozen_hip_precision.md).
+# HEAD_PRECISION=fp32 restores the FP32 head; each switch can still be set to 0.
+# A head with a message or readout cut-off keeps the FP32 head: the FP16 edge
+# kernels need complete graphs (nonfinite gradients in the test of 2026-11-28).
+if [[ -n "${HEAD_MESSAGE_CUTOFF:-}" || -n "${HEAD_READOUT_CUTOFF:-}" ]]; then
+    : "${HEAD_PRECISION:=fp32}"
+fi
+: "${HEAD_PRECISION:=fp16-edge}"
+if [[ "$HEAD_PRECISION" == fp16-edge ]]; then
+    : "${FUSED_RADIAL:=1}" "${SEGMENTED_SCATTER:=1}" "${FUSED_SCATTER:=1}"
+    : "${FUSED_WIGNER:=1}" "${FUSED_RANGE_PACK:=1}" "${SPLIT_RADIAL:=1}"
+    : "${SKINNY_READOUT:=1}" "${TUNED_EDGE_KERNELS:=1}" "${RADIAL_TILE:=512}"
+    if [[ "${CUDA_GRAPHS:-0}" != 1 ]]; then : "${DYNAMIC_LOSS_SCALE:=1}"; fi
+fi
+# The compiled head crashes with the FP16 edge kernels (CUDA illegal memory
+# access in the first backward pass, torch 2.8, test of 2026-11-28, also with
+# RADIAL_FP32_LAYERS=0), so compilation is off for that mode. COMPILE_HEAD=1
+# switches it on again.
+if [[ "$HEAD_PRECISION" == fp16-edge ]]; then : "${COMPILE_HEAD:=0}"; else : "${COMPILE_HEAD:=1}"; fi
 cd "$CODE_ROOT"
 export PYTHONPATH="$CODE_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 args=(
@@ -104,13 +125,15 @@ args=(
     --max-batch "${GLOBAL_BATCH_CAP:-64}" --max-atoms "${GLOBAL_ATOM_TARGET:-2560}"
     --microbatch-pairs "${MICROBATCH_PAIRS:-524288}"
     --workers "${LOADER_WORKERS:-2}" --prefetch-factor "${PREFETCH_FACTOR:-8}" --window-shards 8
-    --tf32 --backbone-precision fp16 --head-precision "${HEAD_PRECISION:-fp32}"
+    --tf32 --backbone-precision fp16 --head-precision "$HEAD_PRECISION"
     --backbone-graph-version 4 --grouped-mole --fused-backbone
-    --fused-rotations --block-so2 --projected-readout --compile-head
+    --fused-rotations --block-so2 --projected-readout
     --checkpoint-every "${CHECKPOINT_EVERY:-5000}" --validate-every "${VALIDATE_EVERY:-400000}" --log-every 100
     --refresh-data-every 0 --data-seed "${DATA_SEED:-7}"
     --stop-file "$RUN_ROOT/STOP"
 )
+if [[ "$COMPILE_HEAD" == 1 ]]; then args+=(--compile-head); fi
+if [[ -n "${TF32_SCOPE:-}" ]]; then args+=(--tf32-scope "$TF32_SCOPE"); fi
 if [[ "${ADOPT_DATA_SEQUENCE:-0}" == 1 ]]; then args+=(--adopt-data-sequence); fi
 if [[ -n "${VALIDATION_MANIFEST:-}" ]]; then args+=(--validation-manifest "$VALIDATION_MANIFEST"); fi
 if [[ -n "${FINAL_VALIDATION_MANIFEST:-}" ]]; then args+=(--final-validation-manifest "$FINAL_VALIDATION_MANIFEST"); fi
