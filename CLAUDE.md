@@ -289,8 +289,13 @@ This includes:
   predicted Hessian (eigenvalue MAE 0.011 against FP32) and gives a gradient
   with cosine -0.72 to the FP32 gradient. Keep at least the first radial
   `Linear` layer in FP32; the default is 2.
-- `--compile-head` with `--head-precision fp16-edge` gives a CUDA illegal memory
-  access in the first backward pass (torch 2.8.0+cu128, A100). The segment
-  launcher compiles only the FP32 head.
-- The FP16 edge kernels need complete graphs. With a head message or readout
-  cut-off they give nonfinite gradients; `train.py` rejects that combination.
+- `--skinny-readout` cannot be compiled: its Triton kernels take column slices
+  with the parent row stride, the compiled graph copies the slices, and the
+  kernel reads past them (CUDA illegal memory access). The other FP16 edge
+  kernels compile. The launcher compiles the head without the skinny readout.
+- The FP16 edge kernels index complete graphs. A head with a message cut-off
+  therefore runs its message blocks on every pair with a zero envelope beyond
+  the cut-off (`head.complete_message_graph`), which is the same function.
+- Rank precision settings with one training step on a trained head against
+  the FP32 step, not with short trainings: two 300-update runs with the same
+  arithmetic differ by 5% in loss.

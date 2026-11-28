@@ -656,4 +656,8 @@ def enable_edge_precision(head, enabled=True, radial_fp32_layers=0):
                 module.backend = module._hip_original_edge_backend
     head.edge_mixed_precision = enabled
     head.edge_range_scaling = enabled
+    if getattr(head, "message_cutoff_hessian", None) is not None:
+        # The FP16 kernels index complete graphs: run the message blocks on
+        # every pair, with a zero envelope beyond the message cut-off.
+        head.complete_message_graph = enabled
     head.radial_fp32_layers = radial_fp32_layers if enabled else 0

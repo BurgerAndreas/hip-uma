@@ -94,26 +94,26 @@ cancel_successor() {
 queue_successor || true
 
 # Default precision since 2026-11-28: FP16 edge kernels with the first two radial
-# MLP layers in FP32 (trainer default) and the kernels that mode needs. Matched
-# fine-tunes follow FP32 at a quarter of the step time (docs/frozen_hip_precision.md).
+# MLP layers in FP32 (trainer default), the kernels that mode needs, and a
+# compiled head. Matched runs follow FP32 at half to a quarter of the step time
+# (docs/frozen_hip_precision.md). A head with a message cut-off runs its message
+# blocks on the complete graph with a zero envelope beyond the cut-off.
 # HEAD_PRECISION=fp32 restores the FP32 head; each switch can still be set to 0.
-# A head with a message or readout cut-off keeps the FP32 head: the FP16 edge
-# kernels need complete graphs (nonfinite gradients in the test of 2026-11-28).
-if [[ -n "${HEAD_MESSAGE_CUTOFF:-}" || -n "${HEAD_READOUT_CUTOFF:-}" ]]; then
-    : "${HEAD_PRECISION:=fp32}"
-fi
 : "${HEAD_PRECISION:=fp16-edge}"
 if [[ "$HEAD_PRECISION" == fp16-edge ]]; then
     : "${FUSED_RADIAL:=1}" "${SEGMENTED_SCATTER:=1}" "${FUSED_SCATTER:=1}"
     : "${FUSED_WIGNER:=1}" "${FUSED_RANGE_PACK:=1}" "${SPLIT_RADIAL:=1}"
-    : "${SKINNY_READOUT:=1}" "${TUNED_EDGE_KERNELS:=1}" "${RADIAL_TILE:=512}"
+    : "${TUNED_EDGE_KERNELS:=1}" "${RADIAL_TILE:=512}"
     if [[ "${CUDA_GRAPHS:-0}" != 1 ]]; then : "${DYNAMIC_LOSS_SCALE:=1}"; fi
 fi
-# The compiled head crashes with the FP16 edge kernels (CUDA illegal memory
-# access in the first backward pass, torch 2.8, test of 2026-11-28, also with
-# RADIAL_FP32_LAYERS=0), so compilation is off for that mode. COMPILE_HEAD=1
-# switches it on again.
-if [[ "$HEAD_PRECISION" == fp16-edge ]]; then : "${COMPILE_HEAD:=0}"; else : "${COMPILE_HEAD:=1}"; fi
+# The skinny readout kernel cannot be compiled (CUDA illegal memory access: the
+# compiled graph copies its column slices, and the kernel reads past them). It
+# gives no measurable gain uncompiled, so it is off and the head is compiled.
+: "${COMPILE_HEAD:=1}" "${SKINNY_READOUT:=0}"
+if [[ "$COMPILE_HEAD" == 1 && "$SKINNY_READOUT" == 1 ]]; then
+    echo "SKINNY_READOUT=1 needs COMPILE_HEAD=0." >&2
+    exit 2
+fi
 cd "$CODE_ROOT"
 export PYTHONPATH="$CODE_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 args=(

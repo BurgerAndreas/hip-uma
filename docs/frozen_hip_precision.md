@@ -324,3 +324,52 @@ The size- and charge-invariant head (`HEAD_LAYERS=2`, `HEAD_WIDTH_MULTIPLIER=2`,
 | `full` | no | 1.3520 / 0.6402 / 0.6406 | 0.137 |
 
 The two `head-fp32` rows use the same arithmetic and differ by 5% at update 300, so these short runs do not rank the scopes by accuracy.
+
+## FP16 edge kernels for cut-off heads, and the compiled FP16 head (2026-11-28)
+
+This section replaces the two rules of the section above (no compilation and FP32 for cut-off heads).
+
+**Cause of the cut-off failure.** With `--head-message-cutoff` the message blocks ran on the pairs inside the cut-off, a masked subset of the Hessian graph. The FP16 kernels index complete graphs and read wrong memory on a subset.
+**Fix.** `enable_edge_precision` sets `head.complete_message_graph`. The message blocks then keep every pair, and the message envelope is zero at and beyond the cut-off. In FP32 this gives the same Hessians and gradients as the masked graph (difference 0 on 160 structures).
+
+**Cause of the compile failure.** Only `--skinny-readout`. Its Triton kernels receive column slices with the row stride of the parent tensor. The compiled graph copies each slice into a smaller buffer, and the kernel reads past its end. The launcher now compiles the head and leaves the skinny readout off; `train.py` rejects both together.
+
+Probe on a trained cut-off head (2 layers, width 2, 12 Å and 20 Å cut-offs, structural sum rule, bounded charge and spin input; 6,000 training updates; 160 `validation_200k` structures up to 345 atoms; one training step per setting, compared with the FP32 step):
+
+| Setting | Forward + backward | Eigenvalue MAE vs FP32 (mean / p99) | Gradient error |
+| --- | --- | --- | ---: |
+| FP32 | 5.2 s + 10.3 s | 0 | 0 |
+| FP32 forward, TF32 backward (`head-fp32`) | 5.2 s + 3.1 s | 0 | 0.01% |
+| `scoped` TF32 | 3.2 s + 3.1 s | 0.00004 / 0.00007 | 0.01% |
+| Full TF32 | 1.7 s + 3.1 s | 0.00333 / 0.00665 | 0.65% |
+| `bf16-mlp` | 4.8 s + 3.1 s | 0.02282 / 0.03840 | 4.7% |
+| `fp16-edge`, 2 FP32 radial layers | 2.0 s + 2.8 s | 0.00038 / 0.00087 | 0.12% |
+| `fp16-edge`, 3 FP32 radial layers | 2.3 s + 3.5 s | 0.00016 / 0.00024 | 0.02% |
+| `fp16-edge`, 0 FP32 radial layers | 1.7 s + 2.6 s | 0.00342 / 0.00640 | 0.61% |
+
+Matched continuations of that head from update 6,000 to 9,000 (same seed and data order, FP32 evaluation of the EMA head on 200 dev structures):
+
+| Head in training steps | Updates/s | Dev eigenvalue MAE | Low-3 overlap |
+| --- | ---: | ---: | ---: |
+| FP32 forward, TF32 backward | 1.64 | 0.0483 | 0.660 |
+| `scoped` TF32 | 1.97 | 0.0469 | 0.664 |
+| `fp16-edge`, 2 FP32 radial layers | 3.23 | 0.0475 | 0.661 |
+
+`train.py` through the launcher on 20 shards over the size range (2,802 samples, 10 to 298 atoms, batches of about 2,150 atoms, A100 80 GB, 300 updates, same data order; large molecules are over-represented against the training set):
+
+| Head | Pairs per microbatch | Compiled | Seconds per update | Block RMSE at update 300 | Peak GPU memory |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Cut-off head, FP32 forward | 393,216 | yes | out of memory | | |
+| Cut-off head, `scoped` TF32 | 393,216 | no | out of memory | | |
+| Cut-off head, `fp16-edge`, skinny readout | 393,216 | no | 0.539 | 0.5381 | 64.3 GB |
+| Cut-off head, `fp16-edge` | 393,216 | no | 0.541 | 0.5379 | 64.3 GB |
+| Cut-off head, `fp16-edge` | 393,216 | yes | 0.419 | 0.5391 | 56.8 GB |
+| Cut-off head, FP32 forward | 262,144 | yes | 0.956 | 0.5863 | 65.1 GB |
+| Cut-off head, `scoped` TF32 | 262,144 | no | 0.807 | 0.5632 | 71.9 GB |
+| Cut-off head, `fp16-edge` | 262,144 | yes | 0.421 | 0.5394 | 38.5 GB |
+| One-layer head, FP32 forward | 524,288 | yes | 0.268 | 0.7918 | 52.9 GB |
+| One-layer head, `fp16-edge`, skinny readout | 524,288 | no | 0.166 | 0.7815 | 31.4 GB |
+| One-layer head, `fp16-edge` | 524,288 | yes | 0.145 | 0.7864 | 31.4 GB |
+
+Launcher default for every head: `fp16-edge`, 2 FP32 radial layers, TF32 in the backbone and the backward pass, compiled head, no skinny readout.
+Chunked inference on large systems still uses the FP32 head with the masked message graph.
