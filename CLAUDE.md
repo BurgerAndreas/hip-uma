@@ -289,3 +289,8 @@ This includes:
   predicted Hessian (eigenvalue MAE 0.011 against FP32) and gives a gradient
   with cosine -0.72 to the FP32 gradient. Keep at least the first radial
   `Linear` layer in FP32; the default is 2.
+- `--compile-head` with `--head-precision fp16-edge` gives a CUDA illegal memory
+  access in the first backward pass (torch 2.8.0+cu128, A100). The segment
+  launcher compiles only the FP32 head.
+- The FP16 edge kernels need complete graphs. With a head message or readout
+  cut-off they give nonfinite gradients; `train.py` rejects that combination.
