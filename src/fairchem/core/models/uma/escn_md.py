@@ -1260,7 +1260,9 @@ class Hessian_Head(nn.Module, HeadInterface):
         self.readout_envelope_scale = float(readout_envelope_scale)
         self.structural_asr = bool(structural_asr)
         self.message_cutoff_hessian = (
-            float(message_cutoff_hessian) if message_cutoff_hessian is not None else None
+            float(message_cutoff_hessian)
+            if message_cutoff_hessian is not None
+            else None
         )
         block_cutoff = (
             self.message_cutoff_hessian
@@ -1372,7 +1374,9 @@ class Hessian_Head(nn.Module, HeadInterface):
             assembly_indices=not hasattr(data, "hip_pair_targets"),
         )
 
-        use_invr = getattr(self, "readout_radial_mode", "gaussian") == "inverse_distance"
+        use_invr = (
+            getattr(self, "readout_radial_mode", "gaussian") == "inverse_distance"
+        )
         fused_wigner = getattr(self, "fused_wigner", False) and not use_invr
         if fused_wigner:
             from fairchem.core.frozen_hip.wigner import frozen_wigner
@@ -1426,6 +1430,14 @@ class Hessian_Head(nn.Module, HeadInterface):
             return x_edge, wigner, wigner_inv_envelope, None
 
         msg_mask = data.edge_distance_hessian < self.message_cutoff_hessian
+        if getattr(self, "complete_message_graph", False):
+            # Keep every pair in the message blocks. The envelope is zero at
+            # and beyond the cut-off, so the result equals the masked graph,
+            # and kernels that need complete graphs stay valid.
+            inside = msg_mask
+            msg_mask = slice(None)
+        else:
+            inside = None
         msg_edge_index = data.edge_index_hessian[:, msg_mask]
         msg_dist = data.edge_distance_hessian[msg_mask]
         if fused_wigner:
@@ -1446,8 +1458,11 @@ class Hessian_Head(nn.Module, HeadInterface):
         else:
             msg_wigner = wigner[msg_mask]
             msg_env = self.backbone.envelope(
-                msg_dist / self.message_cutoff_hessian
-            ).reshape(-1, 1, 1)
+                (msg_dist / self.message_cutoff_hessian).clamp(max=1.0)
+            )
+            if inside is not None:
+                msg_env = msg_env * inside
+            msg_env = msg_env.reshape(-1, 1, 1)
             msg_wigner_inv_envelope = wigner_inv[msg_mask] * msg_env
         msg_x_edge = torch.cat(
             (

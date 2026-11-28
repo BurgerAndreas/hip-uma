@@ -255,12 +255,10 @@ def parse_args():
             "FP16 edge mode requires fused rotations, radial operations, block SO2, "
             "projected readout, and segmented scatter"
         )
-    if args.head_precision == "fp16-edge" and (
-        args.head_message_cutoff is not None or args.head_readout_cutoff < 100.0
-    ):
+    if args.skinny_readout and args.compile_head:
         p.error(
-            "FP16 edge mode requires complete graphs: it gives nonfinite "
-            "gradients with a head message or readout cut-off"
+            "The skinny readout kernel cannot be compiled: use it without "
+            "--compile-head"
         )
     if args.head_precision == "fp16-edge" and args.scaled_linear:
         p.error("FP16 edge mode cannot use adaptive scaled linear operations")
