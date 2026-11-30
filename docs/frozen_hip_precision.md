@@ -373,3 +373,36 @@ Matched continuations of that head from update 6,000 to 9,000 (same seed and dat
 
 Launcher default for every head: `fp16-edge`, 2 FP32 radial layers, TF32 in the backbone and the backward pass, compiled head, no skinny readout.
 Chunked inference on large systems still uses the FP32 head with the masked message graph.
+
+## Pair skipping for cut-off heads (2026-11-30)
+
+This section replaces the complete-message-graph rule of the section above.
+
+**Finding.** Only the segmented radial backward kernel (`segmented_radial_dx`) used the complete-graph layout: it computed the address of the reciprocal pair (j,i) from the per-atom pointer. All forward kernels and the unsegmented backward kernel work on a target-sorted subset of pairs.
+**Change.** With `subset=True` the kernel reads the reciprocal address from `searchsorted(target * N + source, source * N + target)`. `set_message_pair_skipping` selects this path, and a head with a message cut-off now runs its message blocks only on the pairs inside the cut-off. `--complete-message-graph` (launcher: `COMPLETE_MESSAGE_GRAPH=1`) restores the form with every pair.
+
+Probe on the trained cut-off head (6,000 updates), `fp16-edge` with 2 FP32 radial layers, one training step, A100 80 GB:
+
+| Structures | Pairs beyond 12 Å | Message pairs | Forward + backward | Peak memory | Eigenvalue MAE vs FP32 | Gradient error |
+| --- | ---: | --- | --- | ---: | ---: | ---: |
+| 160, all sizes | 27% | all | 1.80 s + 2.63 s | 23.5 GB | 0.00050 | 1.8% |
+| 160, all sizes | 27% | inside cut-off | 1.47 s + 2.16 s | 20.9 GB | 0.00050 | 1.8% |
+| 96, 150 atoms or more | 31% | all | not clean + 9.51 s | 23.1 GB | 0.00070 | 2.0% |
+| 96, 150 atoms or more | 31% | inside cut-off | 2.61 s + 4.91 s | 20.8 GB | 0.00070 | 2.0% |
+
+The forward time of the third row includes kernel compilation. With 3 FP32 radial layers the gradient error is 0.3% and the eigenvalue MAE 0.00017 to 0.00019, with or without skipping.
+
+Compiled launcher, v2 head, 393,216 pairs per microbatch, 400 updates (mean of updates 201 to 400):
+
+| Data | All pairs | Pairs inside cut-off | Block RMSE at 300 / 400 (all, skipped) |
+| --- | ---: | ---: | --- |
+| 10 to 298 atoms (planned training mix) | 0.457 s/update | **0.383 s/update** (16% faster) | 0.529 / 0.579, 0.537 / 0.599 |
+| 12 to 45 atoms (no pair beyond 12 Å; 300 updates, updates 201 to 300) | 0.088 s/update | 0.095 s/update (8% slower) | not compared |
+
+The loss difference is inside the 5% run-to-run spread of two runs with the same arithmetic. Default: skip pairs. Use `COMPLETE_MESSAGE_GRAPH=1` only for data with no structure larger than the message cut-off.
+
+**Readout pairs.** A readout limited to pairs inside the 20 Å cut-off (`fully_connected_hessian = False`) is rejected: 4% of pairs lie beyond 20 Å, the FP32 training gradient changes by 1 to 4%, and the FP16 readout kernels fail with an illegal memory access.
+
+**Inference.** `hipeval` fast mode (`fp16-edge`, 3 FP32 radial layers, fused FP16 backbone, pairs inside the cut-off) on 1,000 `validation_200k` structures: 15.9 s against 40.3 s in FP32 (2.5 times), eigenvalue MAE against FP32 0.00030 (a second FP32 run: 0.00022), eigenvalue MAE against the teacher 0.0797 against 0.0796.
+
+Results: `eval_hessians/results/cutskip_20261130/` (per-structure files) and `backups/` plus `evaluation/cutskip_20261130/` in the private evaluation dataset.

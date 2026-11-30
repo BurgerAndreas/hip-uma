@@ -238,6 +238,7 @@ def mixed_radial_grad(
     g: torch.Tensor,
     need_x: bool,
     tuned: bool = False,
+    subset: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     e, c = edges.shape[1], x.shape[-1]
     dr = torch.empty_like(r)
@@ -254,7 +255,9 @@ def mixed_radial_grad(
             from fairchem.core.frozen_hip.radial_segmented import segmented_radial_dx
 
             bc, be = (256, 4) if c >= 256 else (128, 8)
-            dx = segmented_radial_dx(w, edges, r, g, x.shape[0], bc, be)
+            dx = segmented_radial_dx(
+                w, edges, r, g, x.shape[0], bc, be, None, None, subset
+            )
         else:
             wrap_triton(_backward_node)[grid](
                 w,
@@ -276,18 +279,26 @@ def mixed_radial_grad(
 
 class MixedRadial(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, edges, w, r, tuned):
+    def forward(ctx, x, edges, w, r, tuned, subset=False):
         ctx.save_for_backward(x, edges, w, r)
         ctx.tuned = tuned
+        ctx.subset = subset
         return mixed_radial(x, w, edges, r)
 
     @staticmethod
     def backward(ctx, g):
         x, edges, w, r = ctx.saved_tensors
         dx, dr = mixed_radial_grad(
-            x, w, edges, r, g.contiguous(), ctx.needs_input_grad[0], ctx.tuned
+            x,
+            w,
+            edges,
+            r,
+            g.contiguous(),
+            ctx.needs_input_grad[0],
+            ctx.tuned,
+            ctx.subset,
         )
-        return dx if ctx.needs_input_grad[0] else None, None, None, dr, None
+        return dx if ctx.needs_input_grad[0] else None, None, None, dr, None, None
 
 
 @triton_op("fairchem::hip_split_mixed_radial_grad", mutates_args={})
@@ -301,6 +312,7 @@ def split_mixed_radial_grad(
     g2: torch.Tensor,
     need_x: bool,
     tuned: bool,
+    subset: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     e, c = edges.shape[1], x.shape[-1]
     dr = torch.empty_like(r)
@@ -328,7 +340,9 @@ def split_mixed_radial_grad(
             from fairchem.core.frozen_hip.radial_segmented import segmented_radial_dx
 
             bc, be = (256, 4) if c >= 256 else (128, 8)
-            dx = segmented_radial_dx(w, edges, r, g0, x.shape[0], bc, be, g1, g2)
+            dx = segmented_radial_dx(
+                w, edges, r, g0, x.shape[0], bc, be, g1, g2, subset
+            )
         else:
             wrap_triton(_backward_node)[grid](
                 w,
@@ -352,9 +366,10 @@ class SplitMixedRadial(torch.autograd.Function):
     """Keep angular gradient groups separate through radial backward."""
 
     @staticmethod
-    def forward(ctx, x, edges, w, r, tuned):
+    def forward(ctx, x, edges, w, r, tuned, subset=False):
         ctx.save_for_backward(x, edges, w, r)
         ctx.tuned = tuned
+        ctx.subset = subset
         return mixed_radial(x, w, edges, r).split((3, 4, 2), dim=1)
 
     @staticmethod
@@ -370,8 +385,9 @@ class SplitMixedRadial(torch.autograd.Function):
             g2.contiguous(),
             ctx.needs_input_grad[0],
             ctx.tuned,
+            ctx.subset,
         )
-        return dx if ctx.needs_input_grad[0] else None, None, None, dr, None
+        return dx if ctx.needs_input_grad[0] else None, None, None, dr, None, None
 
 
 def enable_split_radial(head, enabled=True):
@@ -384,14 +400,12 @@ def enable_split_radial(head, enabled=True):
 
 def radial_convolution(conv, x, edges, w, edge_features):
     r = conv.rad_func(edge_features)
+    tuned = getattr(conv, "hip_tuned_edge_kernels", False)
+    subset = getattr(conv, "hip_subset_graph", False)
     if getattr(conv, "hip_split_radial", False):
-        parts = SplitMixedRadial.apply(
-            x, edges, w, r, getattr(conv, "hip_tuned_edge_kernels", False)
-        )
+        parts = SplitMixedRadial.apply(x, edges, w, r, tuned, subset)
     else:
-        messages = MixedRadial.apply(
-            x, edges, w, r, getattr(conv, "hip_tuned_edge_kernels", False)
-        )
+        messages = MixedRadial.apply(x, edges, w, r, tuned, subset)
         parts = messages.split(conv.m_split_sizes, 1)
     e = parts[0].shape[0]
     c = conv.m_output_channels
@@ -602,6 +616,19 @@ def norm_forward(self, x):
     ).to(x.dtype)
 
 
+def set_message_pair_skipping(head, skip=True):
+    """Run the message blocks of a cut-off head only on pairs inside the cut-off.
+
+    With skip=False every pair stays, with a zero envelope beyond the cut-off.
+    Both forms give the same function. The segmented radial gradient kernel
+    then reads reciprocal edge addresses instead of the complete-graph form.
+    """
+    cut = getattr(head, "message_cutoff_hessian", None) is not None
+    head.complete_message_graph = cut and not skip
+    for block in head.blocks:
+        block.edge_wise.so2_conv_1.hip_subset_graph = cut and skip
+
+
 def enable_edge_precision(head, enabled=True, radial_fp32_layers=0):
     """Use FP16 only for edge hidden layers; retain FP32 parameters and outputs.
 
@@ -656,8 +683,6 @@ def enable_edge_precision(head, enabled=True, radial_fp32_layers=0):
                 module.backend = module._hip_original_edge_backend
     head.edge_mixed_precision = enabled
     head.edge_range_scaling = enabled
-    if getattr(head, "message_cutoff_hessian", None) is not None:
-        # The FP16 kernels index complete graphs: run the message blocks on
-        # every pair, with a zero envelope beyond the message cut-off.
-        head.complete_message_graph = enabled
+    # A cut-off head skips the pairs beyond its message cut-off.
+    set_message_pair_skipping(head, getattr(head, "skip_message_pairs", True))
     head.radial_fp32_layers = radial_fp32_layers if enabled else 0

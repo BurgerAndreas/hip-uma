@@ -23,7 +23,7 @@
   "gradient_clip_norm": 10,
   "head_precision": "fp16-edge",
   "radial_fp32_layers": 2,
-  "complete_message_graph": true,
+  "complete_message_graph": false,
   "skinny_readout": false,
   "loss_scale": 1024,
   "dynamic_loss_scale": true,
