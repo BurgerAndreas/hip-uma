@@ -26,6 +26,8 @@ def _node_gradient(
     G1=None,
     G2=None,
     SPLIT: tl.constexpr = False,
+    REV=None,
+    HAS_REV: tl.constexpr = False,
 ):
     atom = tl.program_id(0) // 9
     coefficient = tl.program_id(0) % 9
@@ -45,7 +47,13 @@ def _node_gradient(
         source = tl.load(EDGES + incoming, active, atom).to(tl.int32)
         # Target-major complete graphs contain each reciprocal edge. Recover its
         # address directly, rather than constructing an edge-sized inverse map.
-        reverse = (tl.load(PTR + source) + local_atom - (atom > source)).to(tl.int64)
+        # A graph with skipped pairs has no closed form: read the address.
+        if HAS_REV:
+            reverse = tl.load(REV + incoming, active, 0).to(tl.int64)
+        else:
+            reverse = (tl.load(PTR + source) + local_atom - (atom > source)).to(
+                tl.int64
+            )
         mask = active[:, None] & (channel[None, :] < C)
         value = tl.zeros((BE, BC), tl.float32)
         for j in tl.static_range(5):
@@ -105,9 +113,13 @@ def segmented_radial_dx(
     edge_tile: int = 16,
     gradient1: torch.Tensor | None = None,
     gradient2: torch.Tensor | None = None,
+    subset: bool = False,
 ) -> torch.Tensor:
-    """Require target-major complete graphs with contiguous molecule atoms.
+    """Require target-major graphs that contain each reciprocal edge.
 
+    Complete graphs with contiguous molecule atoms use a closed form for the
+    reciprocal edge. With subset=True the graph may skip pairs (a symmetric
+    distance cut-off), and the reciprocal addresses come from a sorted search.
     Radial coefficients and incoming gradients may use FP16. All products,
     reductions, and returned node gradients use FP32.
     """
@@ -124,6 +136,12 @@ def segmented_radial_dx(
         32,
         num_warps=1,
     )
+    if subset:
+        source, target = edges[0].long(), edges[1].long()
+        reverse = torch.searchsorted(target * nodes + source, source * nodes + target)
+        reverse = reverse.clamp_(max=max(e - 1, 0)).int()
+    else:
+        reverse = ptr
     out = torch.empty((nodes, 9, c), device=radial.device, dtype=torch.float32)
     wrap_triton(_node_gradient)[(nodes * 9, triton.cdiv(c, channel_tile))](
         w,
@@ -139,6 +157,8 @@ def segmented_radial_dx(
         G1=gradient if gradient1 is None else gradient1,
         G2=gradient if gradient2 is None else gradient2,
         SPLIT=gradient1 is not None,
+        REV=reverse,
+        HAS_REV=subset,
         num_warps=4,
     )
     return out

@@ -293,9 +293,14 @@ This includes:
   with the parent row stride, the compiled graph copies the slices, and the
   kernel reads past them (CUDA illegal memory access). The other FP16 edge
   kernels compile. The launcher compiles the head without the skinny readout.
-- The FP16 edge kernels index complete graphs. A head with a message cut-off
-  therefore runs its message blocks on every pair with a zero envelope beyond
-  the cut-off (`head.complete_message_graph`), which is the same function.
+- Only the segmented radial backward kernel needs reciprocal pair addresses.
+  For a head with a message cut-off it reads them from a sorted search
+  (`subset=True`), so the message blocks skip pairs beyond the cut-off (16%
+  faster on 10 to 298 atoms). `--complete-message-graph` keeps every pair; it
+  is 8% faster only when no structure is larger than the cut-off.
+- The FP16 readout and loss kernels index complete readout graphs. Do not set
+  `head.fully_connected_hessian = False` with `fp16-edge` (illegal memory
+  access); in FP32 it also changes the training gradient by 1 to 4%.
 - Rank precision settings with one training step on a trained head against
   the FP32 step, not with short trainings: two 300-update runs with the same
   arithmetic differ by 5% in loss.

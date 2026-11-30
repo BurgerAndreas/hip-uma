@@ -203,6 +203,15 @@ def parse_args():
             "mode of all runs before 2026-11-28."
         ),
     )
+    p.add_argument(
+        "--complete-message-graph",
+        action="store_true",
+        help=(
+            "Head with a message cut-off: keep every pair in the message "
+            "blocks, with a zero envelope beyond the cut-off. The default "
+            "skips these pairs. Both forms give the same function."
+        ),
+    )
     p.add_argument("--compile-head", action="store_true")
     p.add_argument("--scaled-linear", action="store_true")
     p.add_argument("--fused-scatter", action="store_true")
@@ -503,6 +512,7 @@ def main():
         enable_fused_radial(model.head)
     head = model.head
     tf32_scope = TF32Scope(head, args.tf32_scope)
+    head.skip_message_pairs = not args.complete_message_graph
     configure_head_precision(
         head, args.head_precision, radial_fp32_layers=args.radial_fp32_layers
     )
@@ -1086,6 +1096,7 @@ def main():
             "tf32": args.tf32,
             "tf32_scope": args.tf32_scope,
             "radial_fp32_layers": args.radial_fp32_layers,
+            "complete_message_graph": args.complete_message_graph,
             "backbone_precision": args.backbone_precision,
             "backbone_graph_version": args.backbone_graph_version,
             "fused_backbone": args.fused_backbone,
