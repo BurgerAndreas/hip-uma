@@ -304,3 +304,8 @@ This includes:
 - Rank precision settings with one training step on a trained head against
   the FP32 step, not with short trainings: two 300-update runs with the same
   arithmetic differ by 5% in loss.
+- On a 40 GB GPU the v2 head needs `MICROBATCH_PAIRS=196608` (393,216 runs out
+  of memory, 262,144 leaves 3 GB). The step time is the same as with 262,144.
+- The published shards (`hessian_upper`) are not the trainer source layout
+  (`hessian_flat` plus `.verified.json` markers). A new cluster needs the
+  packed `.hip` bundles copied or rebuilt before a launch.

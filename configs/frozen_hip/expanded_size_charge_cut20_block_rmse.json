@@ -9,7 +9,7 @@
   "head_readout_radial": "gaussian",
   "head_structural_asr": true,
   "loss": "block-rmse",
-  "steps": 4000000,
+  "steps": 2000000,
   "weight_decay": 0,
   "dropout": 0,
   "seed": 7,

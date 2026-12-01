@@ -595,6 +595,13 @@ Hashing the 1.17 GB frozen backbone takes approximately one second in the measur
 Saving the 35 MB head and optimizer takes approximately 0.05 seconds.
 The larger interval reduces checkpoint overhead. Signals and allocation endings still request an immediate checkpoint.
 
+`BACKUP_FAMILY=uma` copies the run folder to the private Hugging Face dataset
+every `BACKUP_EVERY_MIN` minutes (default 30) and once when the allocation ends
+(`scripts/backup_run.sh`, target `backups/<host>/<run folder>/`). The node needs
+network access and a Hugging Face token. On clusters whose compute nodes have no
+network (SciNet Balam), start `scripts/backup_run.sh "$RUN_ROOT" uma 30` on a
+login node instead.
+
 A preparation inventory can restrict workers to unfinished bundles:
 
 ```bash
