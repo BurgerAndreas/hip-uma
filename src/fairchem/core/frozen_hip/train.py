@@ -230,6 +230,8 @@ def parse_args():
     p.add_argument("--segmented-scatter", action="store_true")
     p.add_argument("--async-grad-check", action="store_true")
     p.add_argument("--stop-file", type=Path)
+    # Resume a checkpoint that was saved for a smaller step target.
+    p.add_argument("--extend-steps", action="store_true")
     p.add_argument("--refresh-data-every", type=int, default=0)
     args = p.parse_args()
     if not math.isfinite(args.weight_decay) or args.weight_decay < 0:
@@ -649,6 +651,7 @@ def main():
             not args.eval_only
             and not args.benchmark
             and state.get("target_steps") not in (None, args.steps)
+            and not (args.extend_steps and state["target_steps"] < args.steps)
         ):
             raise ValueError("Checkpoint step target differs from this experiment")
         if not args.eval_only:
