@@ -12,8 +12,10 @@
 # scripts/train_frozen_hip_segment.sh resumes latest.pt and queues this file again
 # (CONTINUATION_SCRIPT) until TARGET_STEPS is reached. Settings: PLAN_TRAIN_v2.md.
 #
-#   First start:  RUN_NAME=v2-cut20 TARGET_STEPS=500000 sbatch scripts/balam_train_v2.sbatch
-#   Phase 2:      RUN_NAME=v2-cut20 TARGET_STEPS=2000000 sbatch scripts/balam_train_v2.sbatch
+#   First start (cut20):  RUN_NAME=v2-cut20 TARGET_STEPS=500000 sbatch scripts/balam_train_v2.sbatch
+#   First start (invr):   RUN_NAME=v2-invr TARGET_STEPS=500000 HEAD_READOUT_CUTOFF=100.0 \
+#                         HEAD_READOUT_RADIAL=inverse_distance sbatch scripts/balam_train_v2.sbatch
+#   Phase 2:              RUN_NAME=v2-cut20 TARGET_STEPS=2000000 sbatch scripts/balam_train_v2.sbatch
 #   Stop:         touch $ROOT/runs/$RUN_NAME/STOP
 #   Smoke test:   SBATCH_TIMELIMIT=00:20:00 RUN_NAME=smoke TARGET_STEPS=600 \
 #                 SEGMENT_SECONDS=150 CHECKPOINT_EVERY=100 sbatch scripts/balam_train_v2.sbatch
@@ -44,9 +46,12 @@ export CODE_REVISION="${CODE_REVISION:-}"
 # 11.5 h of training in a 12 h allocation; the rest is for the last checkpoint.
 export SEGMENT_SECONDS="${SEGMENT_SECONDS:-41400}"
 export LOSS_NAME=block-rmse
-# v2 head (configs/frozen_hip/expanded_size_charge_cut20_block_rmse.json).
+# v2 head (cut20 default; override HEAD_READOUT_CUTOFF=100.0 HEAD_READOUT_RADIAL=inverse_distance for invr).
 export HEAD_LAYERS=2 HEAD_WIDTH_MULTIPLIER=2
-export HEAD_MESSAGE_CUTOFF=12.0 HEAD_READOUT_CUTOFF=20.0 HEAD_READOUT_RADIAL=gaussian
+export HEAD_MESSAGE_CUTOFF="${HEAD_MESSAGE_CUTOFF:-12.0}"
+export HEAD_READOUT_CUTOFF="${HEAD_READOUT_CUTOFF:-20.0}"
+export HEAD_READOUT_RADIAL="${HEAD_READOUT_RADIAL:-gaussian}"
+export HEAD_READOUT_ENVELOPE_SCALE="${HEAD_READOUT_ENVELOPE_SCALE:-6.0}"
 export HEAD_STRUCTURAL_ASR=1 HEAD_CHARGE_SPIN=1 HEAD_CHARGE_SPIN_MODE=intensive_bounded
 export HEAD_CHARGE_SPIN_GAIN_SCALE=1.0
 # 40 GB GPU: 393,216 pairs run out of memory; 196,608 peak at 28 GB.
@@ -56,6 +61,7 @@ export FAST_PACKED_LOADER="${FAST_PACKED_LOADER:-1}"
 export PACKED_WINDOW_PREFETCH="${PACKED_WINDOW_PREFETCH:-1}"
 export PACKED_WINDOW_MEMORY_GB="${PACKED_WINDOW_MEMORY_GB:-4}"
 export CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-5000}"
+export VALIDATE_EVERY="${VALIDATE_EVERY:-100000}"
 
 # Home is read-only on compute nodes; caches go to the run folder.
 mkdir -p "$RUN_ROOT/home/.cache" "$RUN_ROOT/tmp"
