@@ -9,16 +9,17 @@
 #SBATCH --signal=B:USR1@600
 #SBATCH --output=/scratch/aburger/hip-uma-v2-train/logs/%x-%j.out
 # HIP-UMA v2 head on SciNet Balam (A100 40 GB): one allocation of the segment chain.
-# scripts/train_frozen_hip_segment.sh resumes latest.pt and queues this file again
-# (CONTINUATION_SCRIPT) until TARGET_STEPS is reached. Settings: PLAN_TRAIN_v2.md.
+# scripts/train_frozen_hip_segment.sh resumes latest.pt. One allocation does not
+# queue the next one; scripts/balam_submit_chain.sh N queues N dependent
+# allocations of this file. Settings: PLAN_TRAIN_v2.md.
 #
-#   First start (cut20):  RUN_NAME=v2-cut20 TARGET_STEPS=500000 sbatch scripts/balam_train_v2.sbatch
+#   First start (cut20):  RUN_NAME=v2-cut20 TARGET_STEPS=500000 bash scripts/balam_submit_chain.sh 6
 #   First start (invr):   RUN_NAME=v2-invr TARGET_STEPS=500000 HEAD_READOUT_CUTOFF=100.0 \
-#                         HEAD_READOUT_RADIAL=inverse_distance sbatch scripts/balam_train_v2.sbatch
-#   Phase 2:              RUN_NAME=v2-cut20 TARGET_STEPS=2000000 sbatch scripts/balam_train_v2.sbatch
+#                         HEAD_READOUT_RADIAL=inverse_distance bash scripts/balam_submit_chain.sh 6
+#   Phase 2:              RUN_NAME=v2-cut20 TARGET_STEPS=2000000 bash scripts/balam_submit_chain.sh 16
 #   Stop:         touch $ROOT/runs/$RUN_NAME/STOP
 #   Smoke test:   SBATCH_TIMELIMIT=00:20:00 RUN_NAME=smoke TARGET_STEPS=600 \
-#                 SEGMENT_SECONDS=150 CHECKPOINT_EVERY=100 sbatch scripts/balam_train_v2.sbatch
+#                 SEGMENT_SECONDS=240 CHECKPOINT_EVERY=100 bash scripts/balam_submit_chain.sh 4
 #
 # Compute nodes have no network: run scripts/backup_run.sh RUN_ROOT uma 30 in tmux
 # on a login node. Create $ROOT/logs before the first sbatch call.
@@ -36,7 +37,9 @@ export PYTHON_BIN="${PYTHON_BIN:-$ASSETS/env/uma/bin/python}"
 export DATA_ROOT="${DATA_ROOT:-$TRAIN_DATA}"
 export PACKED_ROOT="${PACKED_ROOT:-$TRAIN_DATA/train}"
 export RUN_ROOT="$ROOT/runs/$RUN_NAME"
-export CONTINUATION_SCRIPT="$CODE_ROOT/scripts/balam_train_v2.sbatch"
+# Balam rejects sbatch calls from compute jobs: no self-continuation here.
+# scripts/balam_submit_chain.sh queues the dependent allocations on a login node.
+export CONTINUATION_SCRIPT=""
 export HIP_UMA_BACKBONE_PATH="${HIP_UMA_BACKBONE_PATH:-$ASSETS/weights/uma/uma-s-1p2.pt}"
 if [[ -z "${CODE_REVISION:-}" && -s "$CODE_ROOT/REVISION" ]]; then
     CODE_REVISION=$(<"$CODE_ROOT/REVISION")
