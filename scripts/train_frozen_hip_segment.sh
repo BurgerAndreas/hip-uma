@@ -68,8 +68,15 @@ queue_successor() {
         fi
     fi
     local response
+    # Some sites (Slurm 25.11 on SciNet Balam) reject --kill-on-invalid-dep.
+    local -a invalid_dep=()
+    local sbatch_help
+    sbatch_help=$(timeout -k 5s 30s sbatch --help 2>/dev/null || true)
+    if [[ "$sbatch_help" == *--kill-on-invalid-dep* ]]; then
+        invalid_dep=(--kill-on-invalid-dep=yes)
+    fi
     if response=$(SEGMENT_INDEX=$((SEGMENT_INDEX + 1)) timeout -k 5s 150s sbatch \
-        --parsable --dependency="afterany:$SLURM_JOB_ID" --kill-on-invalid-dep=yes \
+        --parsable --dependency="afterany:$SLURM_JOB_ID" "${invalid_dep[@]}" \
         --export=ALL "$CONTINUATION_SCRIPT"); then
         continuation_job="${response%%;*}"
         if [[ ! "$continuation_job" =~ ^[0-9]+$ ]]; then

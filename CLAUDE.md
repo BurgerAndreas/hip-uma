@@ -309,3 +309,5 @@ This includes:
 - The published shards (`hessian_upper`) are not the trainer source layout
   (`hessian_flat` plus `.verified.json` markers). A new cluster needs the
   packed `.hip` bundles copied or rebuilt before a launch.
+- Slurm 25.11 on SciNet Balam rejects `sbatch --kill-on-invalid-dep`. The
+  segment launcher adds this option only when `sbatch --help` lists it.
