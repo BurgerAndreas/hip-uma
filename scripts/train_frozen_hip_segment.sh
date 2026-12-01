@@ -197,6 +197,23 @@ case "${ISOLATE_LOADER_IPC:-0}" in
     1) trainer_launcher=(bash "$CODE_ROOT/scripts/with_private_shm.sh") ;;
     *) echo "ISOLATE_LOADER_IPC must be 0 or 1." >&2; cancel_successor; exit 2 ;;
 esac
+# Off-cluster back-up: BACKUP_FAMILY=uma|orb copies RUN_ROOT to the private
+# Hugging Face dataset every BACKUP_EVERY_MIN minutes and once at the end
+# (scripts/backup_run.sh). It needs network access and a token on this node; on
+# clusters without them, run backup_run.sh on a login node instead.
+backup_pid=""
+stop_backup() {
+    [[ -n "$backup_pid" ]] || return 0
+    kill "$backup_pid" 2>/dev/null || true
+    timeout -k 10s "${BACKUP_FINAL_SECONDS:-600}" bash "$CODE_ROOT/scripts/backup_run.sh" \
+        "$RUN_ROOT" "$BACKUP_FAMILY" 9>&- >>"$RUN_ROOT/backup.log" 2>&1 || true
+}
+if [[ -n "${BACKUP_FAMILY:-}" ]]; then
+    bash "$CODE_ROOT/scripts/backup_run.sh" "$RUN_ROOT" "$BACKUP_FAMILY" \
+        "${BACKUP_EVERY_MIN:-30}" 9>&- >>"$RUN_ROOT/backup.log" 2>&1 &
+    backup_pid=$!
+    trap stop_backup EXIT
+fi
 "${trainer_launcher[@]}" "$PYTHON_BIN" -m fairchem.core.frozen_hip.train "${args[@]}" &
 trainer_pid=$!
 trap forward_signal USR1
