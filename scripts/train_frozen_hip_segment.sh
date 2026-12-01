@@ -142,6 +142,8 @@ args=(
 if [[ "$COMPILE_HEAD" == 1 ]]; then args+=(--compile-head); fi
 if [[ -n "${TF32_SCOPE:-}" ]]; then args+=(--tf32-scope "$TF32_SCOPE"); fi
 if [[ "${ADOPT_DATA_SEQUENCE:-0}" == 1 ]]; then args+=(--adopt-data-sequence); fi
+# EXTEND_STEPS=1 resumes a run that was saved for a smaller TARGET_STEPS.
+if [[ "${EXTEND_STEPS:-0}" == 1 ]]; then args+=(--extend-steps); fi
 if [[ -n "${VALIDATION_MANIFEST:-}" ]]; then args+=(--validation-manifest "$VALIDATION_MANIFEST"); fi
 if [[ -n "${FINAL_VALIDATION_MANIFEST:-}" ]]; then args+=(--final-validation-manifest "$FINAL_VALIDATION_MANIFEST"); fi
 if [[ -n "${DATASET_REVISION:-}" ]]; then args+=(--dataset-revision "$DATASET_REVISION"); fi
