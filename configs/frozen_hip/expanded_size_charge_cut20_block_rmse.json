@@ -33,7 +33,7 @@
   "compile_head": true,
   "cuda_graph_cache": 2,
   "cuda_graph_max_edges": 65536,
-  "validate_every": 400000,
+  "validate_every": 100000,
   "monitoring_validation_samples": 10000,
   "monitoring_selection_seed": 20261022,
   "final_validation_samples": 200000,
