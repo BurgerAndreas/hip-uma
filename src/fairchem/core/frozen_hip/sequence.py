@@ -65,6 +65,7 @@ class BatchRequest:
     before: tuple
     after: tuple
     update_index: int
+    next_sources: tuple = ()
 
 
 class PackedSequence(Sampler):
@@ -249,6 +250,16 @@ class PackedSequence(Sampler):
                 if first > len(batches):
                     raise ValueError("Saved batch cursor exceeds its training window")
                 epoch_batches += len(batches)
+                if window + 1 < windows:
+                    next_sources = tuple(
+                        order[
+                            (window + 1) * self.stream.window_files : (window + 2)
+                            * self.stream.window_files
+                        ]
+                    )
+                else:
+                    next_order = self.sources(epoch + 1)
+                    next_sources = tuple(next_order[: self.stream.window_files])
                 for b in range(first, len(batches)):
                     after = (epoch, window, b + 1)
                     if b + 1 == len(batches):
@@ -266,6 +277,7 @@ class PackedSequence(Sampler):
                         (epoch, window, b),
                         after,
                         update_index,
+                        next_sources,
                     )
                     update_index += 1
             if not epoch_batches and start_window == 0 and start_batch == 0:
@@ -280,12 +292,38 @@ class PlannedPackedDataset(Dataset):
     def __init__(self, stream):
         self.stream = stream
         self.key, self.window = None, None
+        self._prefetch_pool = None
+        self._prefetch_key = None
+        self._prefetch_future = None
+
+    def _start_prefetch(self, next_sources):
+        if not (self.stream.prefetch_window and next_sources):
+            return
+        if next_sources == self.key or next_sources == self._prefetch_key:
+            return
+        if self._prefetch_pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            self._prefetch_pool = ThreadPoolExecutor(max_workers=1)
+        self._prefetch_key = next_sources
+        self._prefetch_future = self._prefetch_pool.submit(
+            self.stream._load_window, next_sources
+        )
 
     def __getitem__(self, request):
         if request.sources != self.key:
-            self.window = self.stream._load_window(request.sources)
+            if (
+                self._prefetch_future is not None
+                and self._prefetch_key == request.sources
+            ):
+                self.window = self._prefetch_future.result()
+                self._prefetch_future = None
+                self._prefetch_key = None
+            else:
+                self.window = self.stream._load_window(request.sources)
             self.key = request.sources
             self.identities = tuple(source_identity(v, h) for v, h in self.window)
+        self._start_prefetch(request.next_sources)
         if self.identities != request.identities:
             raise ValueError("Training source changed after sequence planning")
         operation = (

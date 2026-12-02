@@ -755,6 +755,7 @@ def main():
             pack_features_fp16=args.pack_features_fp16,
             include_cache_metadata=not args.feature_cache_read_only,
             fast_packing=args.fast_packed_loader,
+            prefetch_window=args.packed_window_prefetch,
             window_files=args.window_shards,
             window_memory_bytes=int(args.packed_window_memory_gb * 1024**3),
         )
