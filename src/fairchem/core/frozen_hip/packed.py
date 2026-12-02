@@ -86,6 +86,32 @@ def write_packed(path, arrays, metadata):
     temporary.replace(path)
 
 
+def open_packed_sequential(path):
+    """
+    Read a packed file sequentially into RAM (avoids 4 KB mmap page faults on Lustre).
+    """
+    path = Path(path)
+    raw = path.read_bytes()
+    if raw[:8] != MAGIC:
+        raise ValueError("Unexpected HIP packed file version")
+    size = struct.unpack("<Q", raw[8:16])[0]
+    header = json.loads(raw[16 : 16 + size])
+    mapping = np.frombuffer(raw, dtype=np.uint8)
+    begin = 16 + size
+    arrays = {}
+    for name, row in header["arrays"].items():
+        shape = tuple(row["shape"])
+        dtype = np.dtype(row["dtype"])
+        count = int(np.prod(shape))
+        offset = begin + row["offset"]
+        arrays[name] = (
+            mapping[offset : offset + count * dtype.itemsize].view(dtype).reshape(shape)
+            if count
+            else np.empty(shape, dtype=dtype)
+        )
+    return arrays, header
+
+
 def open_packed(path):
     """
     Open arrays as read-only memory maps with no decompression or whole-file copy.
@@ -508,10 +534,21 @@ class PackedHessianStream(IterableDataset):
         )
 
     def _load_window(self, sources):
+        paths = [self.root / self.markers[source] for source in sources]
+        if self.prefetch_window and len(paths) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=min(4, len(paths))) as pool:
+                opened = list(pool.map(open_packed_sequential, paths))
+            already_staged = True
+        elif self.prefetch_window:
+            opened = [open_packed_sequential(p) for p in paths]
+            already_staged = True
+        else:
+            opened = [open_packed(p) for p in paths]
+            already_staged = False
         window, staged_bytes = [], 0
-        for source in sources:
-            path = self.root / self.markers[source]
-            values, header = open_packed(path)
+        for path, (values, header) in zip(paths, opened, strict=True):
             if "features" in values:
                 if header["backbone_sha256"] != self.backbone_sha256:
                     raise ValueError("Packed features belong to a different backbone")
@@ -573,7 +610,7 @@ class PackedHessianStream(IterableDataset):
                 maximum = np.max(np.abs(values["features"]), initial=0)
                 if not np.isfinite(maximum) or maximum > np.finfo(np.float16).max:
                     raise ValueError("Cached features exceed finite FP16 packing range")
-            if self.window_memory_bytes:
+            if self.window_memory_bytes and not already_staged:
                 values, used = stage_packed_arrays(
                     values,
                     self.window_memory_bytes - staged_bytes,
