@@ -121,7 +121,7 @@ def generate_graph(
     max_neighbors: int,
     enforce_max_neighbors_strictly: bool,
     radius_pbc_version: int,
-    pbc: torch.Tensor,
+    pbc: torch.Tensor | bool,
     node_partition: torch.Tensor | None = None,
 ) -> dict:
     """Generate a graph representation from atomic structure data.
@@ -137,7 +137,7 @@ def generate_graph(
         enforce_max_neighbors_strictly (bool): Whether to strictly enforce the maximum number of neighbors.
         radius_pbc_version: the radius graph implementation. Version 4 supports
             frozen nonperiodic molecular coordinates through HIP metadata.
-        pbc (list[bool]): The periodic boundary conditions in 3 dimensions, defaults to [True,True,True] for 3D pbc
+        pbc: Periodic flags per dimension, or a host bool for uniform flags.
         node_partition (torch.Tensor | None): The partitioning of the nodes (atoms) for distributed inference. If provided, returned graph will be filtered to keep only edges where the target atom (edge_index[1,:]) belongs to the current rank's partition.
 
     Returns:
@@ -159,7 +159,9 @@ def generate_graph(
             from fairchem.core.frozen_hip.radius import nonperiodic_graph
 
             if node_partition is not None:
-                raise ValueError("Fused molecular graphs do not support graph partitioning")
+                raise ValueError(
+                    "Fused molecular graphs do not support graph partitioning"
+                )
             return nonperiodic_graph(data, cutoff, max_neighbors, pbc)
     if radius_pbc_version in (1, 4):
         radius_graph_pbc_fn = radius_graph_pbc
@@ -169,6 +171,8 @@ def generate_graph(
             data["node_partition"] = node_partition
     elif radius_pbc_version == 3:
         radius_graph_pbc_fn = radius_graph_pbc_nvidia
+        if isinstance(pbc, bool):
+            pbc = torch.full((len(data.natoms), 3), pbc, dtype=torch.bool)
     else:
         raise ValueError(f"Invalid radius_pbc version {radius_pbc_version}")
 

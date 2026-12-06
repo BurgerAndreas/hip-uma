@@ -868,6 +868,8 @@ def main():
     def move(data):
         sizes = data.natoms.tolist()
         pbc = data.pbc
+        # Record the uniform nonperiodic case before any device transfer.
+        data.hip_nonperiodic = not bool(pbc.any())
         if args.packed_data and hasattr(data, "hip_features"):
             # Cached, complete HIP graphs need neither periodic cells nor CSD
             # inputs. Keep unused bookkeeping off the device transfer stream.

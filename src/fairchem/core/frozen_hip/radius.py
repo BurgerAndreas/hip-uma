@@ -81,7 +81,7 @@ def nonperiodic_graph(data, cutoff, max_neighbors, pbc):
         raise ValueError("Fused radius graphs require CUDA FP32 coordinates")
     if data.pos.requires_grad:
         raise ValueError("Fused radius graphs require frozen coordinates")
-    if pbc is None or bool(pbc.any()):
+    if pbc is not False and (pbc is None or pbc is True or bool(pbc.any())):
         raise ValueError("Fused radius graphs require explicit nonperiodic flags")
     sizes = data.hip_sizes
     if not sizes or min(sizes) < 1 or max(sizes) > 1024:

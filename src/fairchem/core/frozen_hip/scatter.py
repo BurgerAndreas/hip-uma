@@ -64,7 +64,16 @@ def _m_order(k):
 
 @triton.jit
 def _segment_rotate(
-    X, W, PTR, OUT, C: tl.constexpr, BC: tl.constexpr, BE: tl.constexpr
+    X,
+    W,
+    PTR,
+    OUT,
+    C: tl.constexpr,
+    BC: tl.constexpr,
+    BE: tl.constexpr,
+    X1=None,
+    X2=None,
+    SPLIT: tl.constexpr = False,
 ):
     atom = tl.program_id(0) // 9
     coefficient = tl.program_id(0) % 9
@@ -83,10 +92,16 @@ def _segment_rotate(
             if j < width:
                 k = low + j
                 rotation = tl.load(W + e * 81 + coefficient * 9 + k, e < end, 0)
+                m = _m_order(k)
+                if SPLIT:
+                    group = tl.where(m < 3, X, tl.where(m < 7, X1, X2))
+                    count = tl.where(m < 3, 3, tl.where(m < 7, 4, 2))
+                    m -= tl.where(m < 3, 0, tl.where(m < 7, 3, 7))
+                else:
+                    group = X
+                    count = 9
                 x = tl.load(
-                    X + e[:, None] * (9 * C) + _m_order(k) * C + channel[None, :],
-                    mask,
-                    0,
+                    group + (e[:, None] * count + m) * C + channel[None, :], mask, 0
                 )
                 value += rotation[:, None] * x
         total += value
@@ -107,7 +122,7 @@ def segment_rotate(
     )
     out = x.new_empty((nodes, 9, c))
     wrap_triton(_segment_rotate)[(nodes * 9, triton.cdiv(c, 32))](
-        x, w, pointers, out, c, 32, 32, num_warps=4
+        x, w, pointers, out, c, 32, 32, None, None, False, num_warps=4
     )
     return out
 
@@ -157,6 +172,9 @@ def rotate_gather(
         edges,
         True,
         offset,
+        None,
+        None,
+        False,
         num_warps=1,
     )
     return result

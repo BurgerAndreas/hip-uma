@@ -18,13 +18,18 @@ from torch.library import triton_op, wrap_triton
 from fairchem.core.frozen_hip.linear import half_mm_float_output, quantize
 from fairchem.core.frozen_hip.radial import (
     _KERNEL_CONFIG,
+    _UNUSED_MODAL_STRIDES,
     _backward_node,
     _backward_radial,
     _forward,
     enable_fused_radial,
 )
+from fairchem.core.frozen_hip.radial_segmented import (
+    radial_target_offsets,
+    segmented_radial_dx,
+)
 from fairchem.core.frozen_hip.rotations import FusedRotationBackend
-from fairchem.core.frozen_hip.scatter import _bounds, _segment_rotate
+from fairchem.core.frozen_hip.scatter import _segment_rotate
 from fairchem.core.frozen_hip.so2 import enable_block_so2
 from fairchem.core.models.uma.nn.so2_layers import SO2_m_Conv
 from fairchem.core.models.uma.triton.constants import BLOCK_C, GRID_E_STRIDE
@@ -121,16 +126,17 @@ def linear_forward(self, x):
     )
 
 
-def so2_forward(self, x):
+def so2_forward(self, x, *, modal=False):
     if getattr(self, "hip_fused_range_pack", False) and x.shape[0]:
-        return ComplexHalfLinear.apply(x, self.fc.weight, self.m_output_channels)
+        return ComplexHalfLinear.apply(x, self.fc.weight, self.m_output_channels, modal)
     real, imag = self.fc.weight.split(self.out_channels_half, 0)
     weight = torch.cat((torch.cat((real, -imag), 1), torch.cat((imag, real), 1)), 0)
     out = half_linear(
         x.flatten(1), weight, out32=getattr(self, "hip_fp32_output", False)
     )
     num_l = self.out_channels_half // self.m_output_channels
-    return out.reshape(x.shape[0], 2, num_l, self.m_output_channels).unbind(1)
+    out = out.reshape(x.shape[0], 2, num_l, self.m_output_channels)
+    return out if modal else out.unbind(1)
 
 
 class SplitHalfLinear(torch.autograd.Function):
@@ -174,7 +180,7 @@ class ComplexHalfLinear(torch.autograd.Function):
     """Pack real/imaginary operands and gradients without edge-sized stacks."""
 
     @staticmethod
-    def forward(ctx, x, weight, channels):
+    def forward(ctx, x, weight, channels, modal=False):
         from fairchem.core.frozen_hip.range_pack import expand_complex_weight, pack_pair
 
         flat = x.flatten(1)
@@ -183,19 +189,21 @@ class ComplexHalfLinear(torch.autograd.Function):
         wh = expand_complex_weight(wh)
         ctx.save_for_backward(xh, wh, sx, sw)
         ctx.shape = x.shape
+        ctx.modal = modal
         output = half_mm_float_output(xh, wh.t()) * (sx * sw)
-        width = weight.shape[0] // 2
-        return (
-            output[:, :width].reshape(x.shape[0], -1, channels),
-            output[:, width:].reshape(x.shape[0], -1, channels),
-        )
+        output = output.reshape(x.shape[0], 2, -1, channels)
+        return output if modal else output.unbind(1)
 
     @staticmethod
-    def backward(ctx, real, imaginary):
+    def backward(ctx, real, imaginary=None):
         from fairchem.core.frozen_hip.range_pack import fold_complex_gradient, pack_pair
 
         x, w, sx, sw = ctx.saved_tensors
-        gh, sg, _ = pack_pair(real.flatten(1), imaginary.flatten(1))
+        gh, sg, _ = (
+            pack_pair(real.flatten(1))
+            if ctx.modal
+            else pack_pair(real.flatten(1), imaginary.flatten(1))
+        )
         dx = (
             (half_mm_float_output(gh, w) * (sg * sw)).reshape(ctx.shape)
             if ctx.needs_input_grad[0]
@@ -206,7 +214,7 @@ class ComplexHalfLinear(torch.autograd.Function):
             if ctx.needs_input_grad[1]
             else None
         )
-        return dx, dw, None
+        return dx, dw, None, None
 
 
 def enable_fused_range_pack(head, enabled=True):
@@ -227,9 +235,49 @@ def mixed_radial(
     out = torch.empty((e, 9, 2 * c), device=x.device, dtype=torch.float16)
     tile = _KERNEL_CONFIG["channel_tile"]
     wrap_triton(_forward)[(min(max(e, 1), 8192), triton.cdiv(2 * c, tile))](
-        x, w, edges, r, out, e, c, tile, 8192, num_warps=min(4, tile // 32)
+        x,
+        w,
+        edges,
+        r,
+        out,
+        e,
+        c,
+        tile,
+        8192,
+        None,
+        None,
+        False,
+        num_warps=min(4, tile // 32),
     )
     return out
+
+
+@triton_op("fairchem::hip_edge_split_mixed_radial", mutates_args={})
+def split_mixed_radial(
+    x: torch.Tensor, w: torch.Tensor, edges: torch.Tensor, r: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    e, c = edges.shape[1], x.shape[-1]
+    out0, out1, out2 = (
+        torch.empty((e, modes, 2 * c), device=x.device, dtype=torch.float16)
+        for modes in (3, 4, 2)
+    )
+    tile = _KERNEL_CONFIG["channel_tile"]
+    wrap_triton(_forward)[(min(max(e, 1), 8192), triton.cdiv(2 * c, tile))](
+        x,
+        w,
+        edges,
+        r,
+        out0,
+        e,
+        c,
+        tile,
+        8192,
+        OUT1=out1,
+        OUT2=out2,
+        SPLIT=True,
+        num_warps=min(4, tile // 32),
+    )
+    return out0, out1, out2
 
 
 @triton_op("fairchem::hip_edge_mixed_radial_grad", mutates_args={})
@@ -242,6 +290,8 @@ def mixed_radial_grad(
     need_x: bool,
     tuned: bool = False,
     subset: bool = False,
+    ptr: torch.Tensor | None = None,
+    reverse: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     e, c = edges.shape[1], x.shape[-1]
     dr = torch.empty_like(r)
@@ -251,15 +301,26 @@ def mixed_radial_grad(
     warps = min(4, tile // 32)
     grid = (min(max(e, 1), 8192), triton.cdiv(2 * c, tile))
     wrap_triton(_backward_radial)[grid](
-        x, w, edges, g, dr, e, c, tile, 8192, G1=g, G2=g, SPLIT=False, num_warps=warps
+        x,
+        w,
+        edges,
+        g,
+        dr,
+        e,
+        c,
+        tile,
+        8192,
+        g,
+        g,
+        False,
+        *_UNUSED_MODAL_STRIDES,
+        num_warps=warps,
     )
     if need_x:
         if segmented:
-            from fairchem.core.frozen_hip.radial_segmented import segmented_radial_dx
-
             bc, be = (256, 4) if c >= 256 else (128, 8)
             dx = segmented_radial_dx(
-                w, edges, r, g, x.shape[0], bc, be, None, None, subset
+                w, edges, r, g, x.shape[0], bc, be, None, None, subset, ptr, reverse
             )
         else:
             wrap_triton(_backward_node)[grid](
@@ -272,9 +333,10 @@ def mixed_radial_grad(
                 c,
                 tile,
                 8192,
-                G1=g,
-                G2=g,
-                SPLIT=False,
+                g,
+                g,
+                False,
+                *_UNUSED_MODAL_STRIDES,
                 num_warps=warps,
             )
     return dx, dr
@@ -282,15 +344,16 @@ def mixed_radial_grad(
 
 class MixedRadial(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, edges, w, r, tuned, subset=False):
-        ctx.save_for_backward(x, edges, w, r)
+    def forward(ctx, x, edges, w, r, tuned, subset=False, ptr=None, reverse=None):
+        x, edges, w, r = (value.contiguous() for value in (x, edges, w, r))
+        ctx.save_for_backward(x, edges, w, r, ptr, reverse)
         ctx.tuned = tuned
         ctx.subset = subset
         return mixed_radial(x, w, edges, r)
 
     @staticmethod
     def backward(ctx, g):
-        x, edges, w, r = ctx.saved_tensors
+        x, edges, w, r, ptr, reverse = ctx.saved_tensors
         dx, dr = mixed_radial_grad(
             x,
             w,
@@ -300,8 +363,19 @@ class MixedRadial(torch.autograd.Function):
             ctx.needs_input_grad[0],
             ctx.tuned,
             ctx.subset,
+            ptr,
+            reverse,
         )
-        return dx if ctx.needs_input_grad[0] else None, None, None, dr, None, None
+        return (
+            dx if ctx.needs_input_grad[0] else None,
+            None,
+            None,
+            dr,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
 @triton_op("fairchem::hip_split_mixed_radial_grad", mutates_args={})
@@ -316,8 +390,12 @@ def split_mixed_radial_grad(
     need_x: bool,
     tuned: bool,
     subset: bool = False,
+    ptr: torch.Tensor | None = None,
+    reverse: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     e, c = edges.shape[1], x.shape[-1]
+    # Pass strides as scalar arguments so a view can depend on the runtime edge count.
+    strides = (*g0.stride(), *g1.stride(), *g2.stride())
     dr = torch.empty_like(r)
     segmented = tuned and e >= 32768 and c >= 128
     dx = torch.zeros_like(x) if need_x and not segmented else x.new_empty(0)
@@ -333,18 +411,17 @@ def split_mixed_radial_grad(
         c,
         tile,
         8192,
-        G1=g1,
-        G2=g2,
-        SPLIT=True,
+        g1,
+        g2,
+        True,
+        *strides,
         num_warps=min(4, tile // 32),
     )
     if need_x:
         if segmented:
-            from fairchem.core.frozen_hip.radial_segmented import segmented_radial_dx
-
             bc, be = (256, 4) if c >= 256 else (128, 8)
             dx = segmented_radial_dx(
-                w, edges, r, g0, x.shape[0], bc, be, g1, g2, subset
+                w, edges, r, g0, x.shape[0], bc, be, g1, g2, subset, ptr, reverse
             )
         else:
             wrap_triton(_backward_node)[grid](
@@ -357,9 +434,10 @@ def split_mixed_radial_grad(
                 c,
                 tile,
                 8192,
-                G1=g1,
-                G2=g2,
-                SPLIT=True,
+                g1,
+                g2,
+                True,
+                *strides,
                 num_warps=min(4, tile // 32),
             )
     return dx, dr
@@ -369,28 +447,40 @@ class SplitMixedRadial(torch.autograd.Function):
     """Keep angular gradient groups separate through radial backward."""
 
     @staticmethod
-    def forward(ctx, x, edges, w, r, tuned, subset=False):
-        ctx.save_for_backward(x, edges, w, r)
+    def forward(ctx, x, edges, w, r, tuned, subset=False, ptr=None, reverse=None):
+        x, edges, w, r = (value.contiguous() for value in (x, edges, w, r))
+        ctx.save_for_backward(x, edges, w, r, ptr, reverse)
         ctx.tuned = tuned
         ctx.subset = subset
-        return mixed_radial(x, w, edges, r).split((3, 4, 2), dim=1)
+        return split_mixed_radial(x, w, edges, r)
 
     @staticmethod
     def backward(ctx, g0, g1, g2):
-        x, edges, w, r = ctx.saved_tensors
+        x, edges, w, r, ptr, reverse = ctx.saved_tensors
         dx, dr = split_mixed_radial_grad(
             x,
             w,
             edges,
             r,
-            g0.contiguous(),
-            g1.contiguous(),
-            g2.contiguous(),
+            g0,
+            g1,
+            g2,
             ctx.needs_input_grad[0],
             ctx.tuned,
             ctx.subset,
+            ptr,
+            reverse,
         )
-        return dx if ctx.needs_input_grad[0] else None, None, None, dr, None, None
+        return (
+            dx if ctx.needs_input_grad[0] else None,
+            None,
+            None,
+            dr,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
 def enable_split_radial(head, enabled=True):
@@ -401,14 +491,17 @@ def enable_split_radial(head, enabled=True):
     head.split_radial = enabled
 
 
-def radial_convolution(conv, x, edges, w, edge_features, *, subset_graph=False):
+def radial_convolution(
+    conv, x, edges, w, edge_features, *, subset_graph=False, segments=None, modal=False
+):
     r = conv.rad_func(edge_features)
     tuned = getattr(conv, "hip_tuned_edge_kernels", False)
     subset = subset_graph or getattr(conv, "hip_subset_graph", False)
+    ptr, reverse = (None, None) if segments is None else segments
     if getattr(conv, "hip_split_radial", False):
-        parts = SplitMixedRadial.apply(x, edges, w, r, tuned, subset)
+        parts = SplitMixedRadial.apply(x, edges, w, r, tuned, subset, ptr, reverse)
     else:
-        messages = MixedRadial.apply(x, edges, w, r, tuned, subset)
+        messages = MixedRadial.apply(x, edges, w, r, tuned, subset, ptr, reverse)
         parts = messages.split(conv.m_split_sizes, 1)
     e = parts[0].shape[0]
     c = conv.m_output_channels
@@ -422,16 +515,20 @@ def radial_convolution(conv, x, edges, w, edge_features, *, subset_graph=False):
         gates, scalar = scalar.split((extra, scalar.shape[-1] - extra), -1)
     out = [scalar.reshape(e, 3, c)]
     for m, block in enumerate(conv.so2_m_conv, 1):
-        out.extend(block(parts[m].reshape(e, 2, (3 - m) * conv.sphere_channels)))
-    return torch.cat(out, 1), gates
+        inputs = parts[m].reshape(e, 2, (3 - m) * conv.sphere_channels)
+        if modal:
+            out.append(block(inputs, modal=True))
+        else:
+            out.extend(block(inputs))
+    return (tuple(out) if modal else torch.cat(out, 1)), gates
 
 
 def project_convolution(conv, projection, messages):
     from fairchem.core.frozen_hip.skinny import skinny_linear, skinny_project
 
-    use_skinny = (
-        getattr(conv, "hip_skinny_readout", False) and messages.shape[0] >= 16384
-    )
+    modal = isinstance(messages, tuple)
+    e = messages[0].shape[0] if modal else messages.shape[0]
+    use_skinny = getattr(conv, "hip_skinny_readout", False) and e >= 16384
     combined = use_skinny and getattr(conv, "hip_combined_skinny_readout", False)
 
     def project(x, weight, bias=None):
@@ -451,8 +548,7 @@ def project_convolution(conv, projection, messages):
         if original.bias is not None
         else None
     )
-    parts = messages.split(conv.m_split_sizes, 1)
-    e = messages.shape[0]
+    parts = messages if modal else messages.split(conv.m_split_sizes, 1)
     weights = [weight]
     out = [] if combined else [project(parts[0].flatten(1), weight, bias).unsqueeze(-1)]
     for m, block in enumerate(conv.so2_m_conv, 1):
@@ -487,13 +583,14 @@ def mixed_scatter(
     offset: int,
     segmented: bool,
     tuned: bool = False,
+    ptr: torch.Tensor | None = None,
+    x1: torch.Tensor | None = None,
+    x2: torch.Tensor | None = None,
 ) -> torch.Tensor:
     e, c = edges.shape[1], x.shape[-1]
     if segmented:
-        ptr = torch.empty(nodes + 1, device=x.device, dtype=torch.int32)
-        wrap_triton(_bounds)[(triton.cdiv(nodes + 1, 32),)](
-            edges, ptr, e, nodes, offset, 32, num_warps=1
-        )
+        if ptr is None:
+            ptr = radial_target_offsets(edges, nodes, offset)
         out = torch.empty((nodes, 9, c), device=x.device, dtype=torch.float32)
         tile = (
             min(triton.next_power_of_2(c), 256)
@@ -502,7 +599,17 @@ def mixed_scatter(
         )
         edge_tile = 4 if tile >= 128 else 32
         wrap_triton(_segment_rotate)[(nodes * 9, triton.cdiv(c, tile))](
-            x, w, ptr, out, c, tile, edge_tile, num_warps=4
+            x,
+            w,
+            ptr,
+            out,
+            c,
+            tile,
+            edge_tile,
+            X1=x1,
+            X2=x2,
+            SPLIT=x1 is not None,
+            num_warps=4,
         )
     else:
         out = torch.zeros((nodes, 9, c), device=x.device, dtype=torch.float32)
@@ -541,6 +648,12 @@ def mixed_gather(
         device=g.device,
         dtype=torch.float32 if output_fp32 else torch.float16,
     )
+    _launch_mixed_gather(g, w, edges, offset, tuned, out)
+    return out
+
+
+def _launch_mixed_gather(g, w, edges, offset, tuned, out, out1=None, out2=None):
+    e, c = edges.shape[1], g.shape[-1]
     tile = (
         min(triton.next_power_of_2(c), 256)
         if tuned and e >= 16384 and c >= 128
@@ -559,19 +672,35 @@ def mixed_gather(
         edges,
         True,
         offset,
+        out1,
+        out2,
+        out1 is not None,
         num_warps=4 if tile >= 128 else 1,
     )
-    return out
+
+
+@triton_op("fairchem::hip_modal_mixed_gather", mutates_args={})
+def modal_mixed_gather(
+    g: torch.Tensor, w: torch.Tensor, edges: torch.Tensor, offset: int, tuned: bool
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    e, c = edges.shape[1], g.shape[-1]
+    scalar = g.new_empty((e, 3, c))
+    m1 = g.new_empty((e, 2, 2, c))
+    m2 = g.new_empty((e, 2, 1, c))
+    _launch_mixed_gather(g, w, edges, offset, tuned, scalar, m1, m2)
+    return scalar, m1, m2
 
 
 class MixedScatter(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, w, edges, nodes, offset, segmented, tuned):
+    def forward(ctx, x, w, edges, nodes, offset, segmented, tuned, ptr=None):
         ctx.save_for_backward(w, edges)
         ctx.offset = offset
         ctx.tuned = tuned
         ctx.output_fp32 = x.dtype == torch.float32
-        return mixed_scatter(x.contiguous(), w, edges, nodes, offset, segmented, tuned)
+        return mixed_scatter(
+            x.contiguous(), w, edges, nodes, offset, segmented, tuned, ptr
+        )
 
     @staticmethod
     def backward(ctx, g):
@@ -586,7 +715,38 @@ class MixedScatter(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
+
+
+class ModalMixedScatter(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x0, x1, x2, w, edges, nodes, offset, tuned, ptr):
+        w, edges = w.contiguous(), edges.contiguous()
+        ctx.save_for_backward(w, edges)
+        ctx.offset = offset
+        ctx.tuned = tuned
+        # The segmented kernel flattens the modal and channel dimensions.
+        return mixed_scatter(
+            x0.contiguous(),
+            w,
+            edges,
+            nodes,
+            offset,
+            True,
+            tuned,
+            ptr,
+            x1.contiguous(),
+            x2.contiguous(),
+        )
+
+    @staticmethod
+    def backward(ctx, gradient):
+        w, edges = ctx.saved_tensors
+        grads = modal_mixed_gather(
+            gradient.contiguous(), w, edges, ctx.offset, ctx.tuned
+        )
+        return (*grads, None, None, None, None, None, None)
 
 
 class MixedBackend(FusedRotationBackend):
@@ -594,9 +754,15 @@ class MixedBackend(FusedRotationBackend):
         self.segmented = segmented
         self.tuned = tuned
 
-    def permute_wigner_inv_edge_to_node(self, x, w, edges, nodes, node_offset=0):
+    def permute_wigner_inv_edge_to_node(
+        self, x, w, edges, nodes, node_offset=0, *, ptr=None
+    ):
+        if isinstance(x, tuple):
+            return ModalMixedScatter.apply(
+                *x, w, edges, nodes, node_offset, self.tuned, ptr
+            )
         return MixedScatter.apply(
-            x, w, edges, nodes, node_offset, self.segmented, self.tuned
+            x, w, edges, nodes, node_offset, self.segmented, self.tuned, ptr
         )
 
 

@@ -1461,6 +1461,9 @@ def permute_wigner_inv_edge_to_node_bwd_dx_kernel(
     EI_ptr=None,
     GATHER: tl.constexpr = False,
     NODE_OFFSET: tl.constexpr = 0,
+    DX1_ptr=None,
+    DX2_ptr=None,
+    SPLIT: tl.constexpr = False,
 ):
     """
     Backward w.r.t. input x: W^T @ dy + L→M permutation.
@@ -1470,7 +1473,7 @@ def permute_wigner_inv_edge_to_node_bwd_dx_kernel(
 
     Grid: (num_edges, num_c_blocks)
     """
-    edge_id = tl.program_id(0)
+    edge_id = tl.program_id(0).to(tl.int64)
     c_block_id = tl.program_id(1)
 
     c_start = c_block_id * BLOCK_C
@@ -1483,7 +1486,6 @@ def permute_wigner_inv_edge_to_node_bwd_dx_kernel(
         if GATHER:
             target = tl.load(EI_ptr + num_edges + edge_id) - NODE_OFFSET
             dy_base = target * 9 * sphere_channels
-        dx_base = edge_id * 9 * sphere_channels
 
         # Load dy in L-major order (sequential reads)
         dy0 = tl.load(
@@ -1570,35 +1572,19 @@ def permute_wigner_inv_edge_to_node_bwd_dx_kernel(
         dx7 = w47 * dy4 + w57 * dy5 + w67 * dy6 + w77 * dy7 + w87 * dy8
         dx8 = w48 * dy4 + w58 * dy5 + w68 * dy6 + w78 * dy7 + w88 * dy8
 
-        # Store to M-major positions using L_TO_M_GATHER_IDX = [0, 2, 6, 3, 7, 1, 5, 8, 4]
-        # out_m[i] = dx_l[L_TO_M_GATHER_IDX[i]]
-        tl.store(
-            DX_ptr + dx_base + 0 * sphere_channels + c_range, dx0, mask=c_mask
-        )  # M=0 <- L=0
-        tl.store(
-            DX_ptr + dx_base + 1 * sphere_channels + c_range, dx2, mask=c_mask
-        )  # M=1 <- L=2
-        tl.store(
-            DX_ptr + dx_base + 2 * sphere_channels + c_range, dx6, mask=c_mask
-        )  # M=2 <- L=6
-        tl.store(
-            DX_ptr + dx_base + 3 * sphere_channels + c_range, dx3, mask=c_mask
-        )  # M=3 <- L=3
-        tl.store(
-            DX_ptr + dx_base + 4 * sphere_channels + c_range, dx7, mask=c_mask
-        )  # M=4 <- L=7
-        tl.store(
-            DX_ptr + dx_base + 5 * sphere_channels + c_range, dx1, mask=c_mask
-        )  # M=5 <- L=1
-        tl.store(
-            DX_ptr + dx_base + 6 * sphere_channels + c_range, dx5, mask=c_mask
-        )  # M=6 <- L=5
-        tl.store(
-            DX_ptr + dx_base + 7 * sphere_channels + c_range, dx8, mask=c_mask
-        )  # M=7 <- L=8
-        tl.store(
-            DX_ptr + dx_base + 8 * sphere_channels + c_range, dx4, mask=c_mask
-        )  # M=8 <- L=4
+        # Store the M-major permutation in one tensor or its three modal groups.
+        for m in tl.static_range(9):
+            value = (dx0, dx2, dx6, dx3, dx7, dx1, dx5, dx8, dx4)[m]
+            if SPLIT and m >= 7:
+                pointer = DX2_ptr
+                row = edge_id * 2 + m - 7
+            elif SPLIT and m >= 3:
+                pointer = DX1_ptr
+                row = edge_id * 4 + m - 3
+            else:
+                pointer = DX_ptr
+                row = edge_id * (3 if SPLIT else 9) + m
+            tl.store(pointer + row * sphere_channels + c_range, value, mask=c_mask)
         edge_id += GRID_E_STRIDE
 
 

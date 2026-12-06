@@ -118,6 +118,8 @@ class Edgewise(torch.nn.Module):
         wigner_inv_envelope,
         total_atoms_across_gp_ranks,
         node_offset: int = 0,
+        *,
+        segments=None,
     ):
         # we perform the all gather upfront once during each forward call so we don't need to repeat this multiple times during activation checkpointing.
         if gp_utils.initialized():
@@ -136,6 +138,7 @@ class Edgewise(torch.nn.Module):
                 wigner,
                 wigner_inv_envelope,
                 node_offset,
+                segments=segments,
             )
         edge_index_partitions = edge_index.split(
             self.activation_checkpoint_chunk_size, dim=1
@@ -223,6 +226,40 @@ class Edgewise(torch.nn.Module):
             ac_mole_start_idx += edge_index_partitions[idx].shape[1]
         return torch.cat(edge_messages, dim=0)
 
+    def uses_modal_messages(self):
+        return (
+            getattr(self, "fused_radial", False)
+            and getattr(self.so2_conv_1, "edge_mixed_precision", False)
+            and getattr(self.so2_conv_1, "hip_split_radial", False)
+            and isinstance(self.act, GateActivation)
+            and self.act.m_prime
+        )
+
+    def _convolve_messages(
+        self, x, x_edge, edge_index, wigner, segments=None, *, packed=False
+    ):
+        modal = self.uses_modal_messages()
+        if getattr(self, "fused_radial", False):
+            from fairchem.core.frozen_hip.radial import radial_convolution
+
+            messages, gates = radial_convolution(
+                self.so2_conv_1,
+                x,
+                edge_index,
+                wigner,
+                x_edge,
+                segments=segments,
+                modal=modal,
+            )
+        else:
+            messages = self.backend.node_to_edge_wigner_permute(x, edge_index, wigner)
+            messages, gates = self.so2_conv_1(messages, x_edge)
+        if modal:
+            return self.so2_conv_2.forward_modal(
+                self.act.forward_modal(gates, messages), packed=packed
+            )
+        return self.so2_conv_2(self.act(gates, messages))
+
     def forward_chunk_messages(
         self,
         x_full,
@@ -235,19 +272,7 @@ class Edgewise(torch.nn.Module):
         set_mole_ac_start_index(self, ac_mole_start_idx)
 
         with record_function("SO2ConvMessages"):
-            if getattr(self, "fused_radial", False):
-                from fairchem.core.frozen_hip.radial import radial_convolution
-
-                x_message, x_0_gating = radial_convolution(
-                    self.so2_conv_1, x_full, edge_index, wigner, x_edge
-                )
-            else:
-                x_message = self.backend.node_to_edge_wigner_permute(
-                    x_full, edge_index, wigner
-                )
-                x_message, x_0_gating = self.so2_conv_1(x_message, x_edge)
-            x_message = self.act(x_0_gating, x_message)
-            x_message = self.so2_conv_2(x_message)
+            x_message = self._convolve_messages(x_full, x_edge, edge_index, wigner)
             x_message = self.backend.edge_wigner_inv_permute(
                 x_message, wigner_inv_envelope
             )
@@ -265,31 +290,30 @@ class Edgewise(torch.nn.Module):
         wigner_inv_envelope,
         node_offset: int = 0,
         ac_mole_start_idx: int = 0,
+        *,
+        segments=None,
     ):
         # here we need to update the ac_start_idx of the mole layers under here for this chunking to
         # work properly with MoLE together
         set_mole_ac_start_index(self, ac_mole_start_idx)
 
         with record_function("SO2Conv"):
-            if getattr(self, "fused_radial", False):
-                from fairchem.core.frozen_hip.radial import radial_convolution
-
-                x_message, x_0_gating = radial_convolution(
-                    self.so2_conv_1, x_full, edge_index, wigner, x_edge
-                )
-            else:
-                x_message = self.backend.node_to_edge_wigner_permute(
-                    x_full, edge_index, wigner
-                )
-                x_message, x_0_gating = self.so2_conv_1(x_message, x_edge)
-            x_message = self.act(x_0_gating, x_message)
-            x_message = self.so2_conv_2(x_message)
+            x_message = self._convolve_messages(
+                x_full,
+                x_edge,
+                edge_index,
+                wigner,
+                segments,
+                packed=getattr(self.backend, "segmented", False),
+            )
+            scatter_options = {} if segments is None else {"ptr": segments[0]}
             new_embedding = self.backend.permute_wigner_inv_edge_to_node(
                 x_message,
                 wigner_inv_envelope,
                 edge_index,
                 x_original_shape,
                 node_offset,
+                **scatter_options,
             )
 
         # reset ac start index
@@ -446,6 +470,8 @@ class eSCNMD_Block(torch.nn.Module):
         total_atoms_across_gp_ranks,
         sys_node_embedding=None,
         node_offset: int = 0,
+        *,
+        segments=None,
     ):
         x_res = x
         x = self.norm_1(x)
@@ -462,6 +488,7 @@ class eSCNMD_Block(torch.nn.Module):
                 wigner_inv_envelope,
                 total_atoms_across_gp_ranks=total_atoms_across_gp_ranks,
                 node_offset=node_offset,
+                segments=segments,
             )
             x = x + x_res
 

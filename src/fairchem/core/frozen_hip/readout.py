@@ -53,12 +53,27 @@ def project_convolution(convolution, projection, messages):
 
 
 def edge_irreps(
-    head, node_embedding, x_edge, edge_index, wigner, wigner_inv, *, subset_graph=False
+    head,
+    node_embedding,
+    x_edge,
+    edge_index,
+    wigner,
+    wigner_inv,
+    *,
+    subset_graph=False,
+    segments=None,
 ):
     """
     Commute the degree-wise projection with rotation and keep its bias outside.
     """
     readout = head.edge_readout
+    conv2 = readout.so2_conv_2
+    combined_skinny = (
+        getattr(conv2, "hip_skinny_readout", False)
+        and getattr(conv2, "hip_combined_skinny_readout", False)
+        and edge_index.shape[1] >= 16384
+    )
+    modal = readout.uses_modal_messages() and not combined_skinny
     if getattr(head, "fused_radial", False):
         from fairchem.core.frozen_hip.radial import radial_convolution
 
@@ -69,14 +84,20 @@ def edge_irreps(
             wigner,
             x_edge,
             subset_graph=subset_graph,
+            segments=segments,
+            modal=modal,
         )
     else:
         messages = readout.backend.node_to_edge_wigner_permute(
             node_embedding, edge_index, wigner
         )
         messages, gates = readout.so2_conv_1(messages, x_edge)
-    messages = readout.act(gates, messages)
-    messages = project_convolution(readout.so2_conv_2, head.edge_projection, messages)
+    messages = (
+        readout.act.forward_modal(gates, messages)
+        if modal
+        else readout.act(gates, messages)
+    )
+    messages = project_convolution(conv2, head.edge_projection, messages)
     irreps = readout.backend.edge_wigner_inv_permute(messages, wigner_inv).squeeze(-1)
     return torch.cat((irreps[:, :1] + head.edge_projection.bias, irreps[:, 1:]), dim=1)
 

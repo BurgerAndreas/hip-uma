@@ -164,6 +164,18 @@ class GateActivation(torch.nn.Module):
 
         return torch.cat((input_tensors_scalars, input_tensors_vectors), dim=1)
 
+    def forward_modal(self, gating_scalars, modes):
+        """Gate the m-ordered groups while keeping each complex operand packed."""
+        gates = self.gate_act(gating_scalars).reshape(
+            gating_scalars.shape[0], self.lmax, self.num_channels
+        )
+        scalar = torch.cat(
+            (self.scalar_act(modes[0][:, :1]), modes[0][:, 1:] * gates), dim=1
+        )
+        return (scalar,) + tuple(
+            mode * gates[:, m - 1 :].unsqueeze(1) for m, mode in enumerate(modes[1:], 1)
+        )
+
 
 class S2Activation(torch.nn.Module):
     """

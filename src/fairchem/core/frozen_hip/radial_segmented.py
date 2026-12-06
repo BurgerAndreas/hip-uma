@@ -7,7 +7,11 @@ import triton
 import triton.language as tl
 from torch.library import triton_op, wrap_triton
 
-from fairchem.core.frozen_hip.radial import _load_modal_gradient, _radial_row
+from fairchem.core.frozen_hip.radial import (
+    _UNUSED_MODAL_STRIDES,
+    _load_modal_gradient,
+    _radial_row,
+)
 from fairchem.core.frozen_hip.scatter import _bounds, _m_order
 
 
@@ -23,12 +27,32 @@ def _node_gradient(
     C: tl.constexpr,
     BC: tl.constexpr,
     BE: tl.constexpr,
-    G1=None,
-    G2=None,
-    SPLIT: tl.constexpr = False,
-    REV=None,
-    HAS_REV: tl.constexpr = False,
+    G1,
+    G2,
+    SPLIT: tl.constexpr,
+    REV,
+    HAS_REV: tl.constexpr,
+    S0_EDGE,
+    S0_MODE,
+    S0_CHANNEL,
+    S1_EDGE,
+    S1_MODE,
+    S1_CHANNEL,
+    S2_EDGE,
+    S2_MODE,
+    S2_CHANNEL,
 ):
+    strides = (
+        S0_EDGE,
+        S0_MODE,
+        S0_CHANNEL,
+        S1_EDGE,
+        S1_MODE,
+        S1_CHANNEL,
+        S2_EDGE,
+        S2_MODE,
+        S2_CHANNEL,
+    )
     atom = tl.program_id(0) // 9
     coefficient = tl.program_id(0) % 9
     channel = tl.program_id(1) * BC + tl.arange(0, BC)
@@ -81,6 +105,7 @@ def _node_gradient(
                     mask,
                     C,
                     SPLIT,
+                    strides,
                 ).to(tl.float32)
                 rr = tl.load(
                     R
@@ -90,7 +115,16 @@ def _node_gradient(
                     0,
                 ).to(tl.float32)
                 gr = _load_modal_gradient(
-                    G, G1, G2, reverse[:, None], m, channel[None, :], mask, C, SPLIT
+                    G,
+                    G1,
+                    G2,
+                    reverse[:, None],
+                    m,
+                    channel[None, :],
+                    mask,
+                    C,
+                    SPLIT,
+                    strides,
                 ).to(tl.float32)
                 value += wi[:, None] * (ri * gi) + wr[:, None] * (rr * gr)
         total += value
@@ -100,6 +134,23 @@ def _node_gradient(
         tl.sum(total, axis=0),
         channel < C,
     )
+
+
+@triton_op("fairchem::hip_radial_target_offsets", mutates_args={})
+def radial_target_offsets(
+    edges: torch.Tensor, nodes: int, offset: int = 0
+) -> torch.Tensor:
+    ptr = torch.empty(nodes + 1, device=edges.device, dtype=torch.int32)
+    wrap_triton(_bounds)[(triton.cdiv(nodes + 1, 32),)](
+        edges, ptr, edges.shape[1], nodes, offset, 32, num_warps=1
+    )
+    return ptr
+
+
+def reciprocal_indices(edges, nodes):
+    source, target = edges[0].long(), edges[1].long()
+    reverse = torch.searchsorted(target * nodes + source, source * nodes + target)
+    return reverse.clamp_(max=max(edges.shape[1] - 1, 0)).int()
 
 
 @triton_op("fairchem::hip_segmented_radial_dx", mutates_args={})
@@ -114,6 +165,8 @@ def segmented_radial_dx(
     gradient1: torch.Tensor | None = None,
     gradient2: torch.Tensor | None = None,
     subset: bool = False,
+    ptr: torch.Tensor | None = None,
+    reverse: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Require target-major graphs that contain each reciprocal edge.
 
@@ -126,22 +179,15 @@ def segmented_radial_dx(
     if (gradient1 is None) != (gradient2 is None):
         raise ValueError("Both additional angular gradient groups are required")
     e, c = edges.shape[1], radial.shape[-1] // 12
-    ptr = torch.empty(nodes + 1, device=edges.device, dtype=torch.int32)
-    wrap_triton(_bounds)[(triton.cdiv(nodes + 1, 32),)](
-        edges,
-        ptr,
-        e,
-        nodes,
-        0,
-        32,
-        num_warps=1,
+    if ptr is None:
+        ptr = radial_target_offsets(edges, nodes)
+    if subset and reverse is None:
+        reverse = reciprocal_indices(edges, nodes)
+    strides = (
+        (*gradient.stride(), *gradient1.stride(), *gradient2.stride())
+        if gradient1 is not None
+        else _UNUSED_MODAL_STRIDES
     )
-    if subset:
-        source, target = edges[0].long(), edges[1].long()
-        reverse = torch.searchsorted(target * nodes + source, source * nodes + target)
-        reverse = reverse.clamp_(max=max(e - 1, 0)).int()
-    else:
-        reverse = ptr
     out = torch.empty((nodes, 9, c), device=radial.device, dtype=torch.float32)
     wrap_triton(_node_gradient)[(nodes * 9, triton.cdiv(c, channel_tile))](
         w,
@@ -154,11 +200,12 @@ def segmented_radial_dx(
         c,
         channel_tile,
         edge_tile,
-        G1=gradient if gradient1 is None else gradient1,
-        G2=gradient if gradient2 is None else gradient2,
-        SPLIT=gradient1 is not None,
-        REV=reverse,
-        HAS_REV=subset,
+        gradient if gradient1 is None else gradient1,
+        gradient if gradient2 is None else gradient2,
+        gradient1 is not None,
+        ptr if reverse is None else reverse,
+        reverse is not None,
+        *strides,
         num_warps=4,
     )
     return out

@@ -58,7 +58,11 @@ from fairchem.core.models.uma.nn.layer_norm import (
     get_normalization_layer,
 )
 from fairchem.core.models.uma.nn.mole_utils import MOLEInterface
-from fairchem.core.models.uma.nn.radial import GaussianSmearing, PolynomialEnvelope
+from fairchem.core.models.uma.nn.radial import (
+    GaussianSmearing,
+    PolynomialEnvelope,
+    SpeciesRadialInput,
+)
 from fairchem.core.models.uma.nn.so3_layers import SO3_Linear
 from fairchem.core.models.uma.outputs import (
     compute_energy,
@@ -613,17 +617,20 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
             ), "Looks like there is no atoms in this graph paralell partition. Cannot proceed"
 
         if self.otf_graph:
-            pbc = None
             if self.always_use_pbc:
-                pbc = torch.ones(len(data_dict), 3, dtype=torch.bool)
+                pbc = True
+            elif data_dict.get("hip_nonperiodic", False):
+                pbc = False
             else:
                 assert (
                     "pbc" in data_dict
                 ), "Since always_use_pbc is False, pbc conditions must be supplied by the input data"
-                pbc = data_dict["pbc"]
-            assert (
-                pbc.all() or (~pbc).all()
-            ), "We can only accept pbc that is all true or all false"
+                flags = data_dict["pbc"]
+                flags = flags if flags.device.type == "cpu" else flags.cpu()
+                pbc = bool(flags.any())
+                assert not pbc or bool(
+                    flags.all()
+                ), "We can only accept pbc that is all true or all false"
             # for v2 graph gen we used to pass node_partition as part of the data_dict directly to radius_pbc to allow it generate partial graphs
             # to make it more general to accomodate v3, we scrapped and instead have generate_graph handle the partitioning after the graph has been generated
             graph_dict = generate_graph(
@@ -1467,20 +1474,50 @@ class Hessian_Head(nn.Module, HeadInterface):
             wigner_inv_envelope = wigner_inv * edge_envelope.reshape(-1, 1, 1)
 
         atomic_numbers_full = data.get("atomic_numbers_full", data.atomic_numbers)
-        source_embedding = self.backbone.source_embedding(
-            atomic_numbers_full[edge_index[0]]
+        source_embedding = self.backbone.source_embedding
+        target_embedding = self.backbone.target_embedding
+        # The factorization regroups FP32 sums. Keep it selectable for matched
+        # validation, and preserve any nonstandard first-layer precision.
+        factor_radial = (
+            data.pos.is_cuda
+            and os.environ.get("HIP_UMA_FACTOR_RADIAL", "0") == "1"
+            and getattr(self, "edge_mixed_precision", False)
+            and getattr(self, "radial_fp32_layers", 0) >= 1
+            and not torch.is_autocast_enabled("cuda")
+            and not hasattr(self, "hip_mole_router")
+            and not source_embedding.weight.requires_grad
+            and not target_embedding.weight.requires_grad
+            and all(
+                edgewise.activation_checkpoint_chunk_size is None
+                and getattr(
+                    edgewise.so2_conv_1.rad_func.net[0].forward, "__func__", None
+                )
+                is nn.Linear.forward
+                for edgewise in [block.edge_wise for block in self.blocks]
+                + [self.edge_readout]
+            )
         )
-        target_embedding = self.backbone.target_embedding(
-            atomic_numbers_full[edge_index[1]]
-        )
-        x_edge = torch.cat(
-            (
-                self.distance_expansion_hessian(distances),
-                source_embedding,
-                target_embedding,
-            ),
-            dim=1,
-        )
+
+        def edge_features(gaussian, species):
+            source, target = species
+            if factor_radial:
+                return SpeciesRadialInput(
+                    gaussian,
+                    source,
+                    target,
+                    source_embedding.weight,
+                    target_embedding.weight,
+                )
+            return torch.cat((gaussian, source, target), dim=1)
+
+        def species_for(edges):
+            source, target = atomic_numbers_full[edges].unbind(0)
+            if factor_radial:
+                return source, target
+            return source_embedding(source), target_embedding(target)
+
+        species = species_for(edge_index)
+        x_edge = edge_features(self.distance_expansion_hessian(distances), species)
         readout_graph = edge_index, x_edge, wigner, wigner_inv_envelope
         if message_cutoff is None:
             return readout_graph, readout_graph, readout_ids
@@ -1502,17 +1539,13 @@ class Hessian_Head(nn.Module, HeadInterface):
             ).reshape(-1)
         msg_dist = msg_distances[msg_ids]
         if reuse_readout:
-            msg_edge_index = edge_index[:, msg_ids]
-            msg_source = source_embedding[msg_ids]
-            msg_target = target_embedding[msg_ids]
+            msg_edge_index = (
+                edge_index if isinstance(msg_ids, slice) else edge_index[:, msg_ids]
+            )
+            msg_species = tuple(values[msg_ids] for values in species)
         else:
             msg_edge_index = data.edge_index_hessian[:, msg_ids]
-            msg_source = self.backbone.source_embedding(
-                atomic_numbers_full[msg_edge_index[0]]
-            )
-            msg_target = self.backbone.target_embedding(
-                atomic_numbers_full[msg_edge_index[1]]
-            )
+            msg_species = species_for(msg_edge_index)
 
         if fused_wigner:
             msg_vectors = vectors if reuse_readout else data.edge_distance_vec_hessian
@@ -1538,9 +1571,8 @@ class Hessian_Head(nn.Module, HeadInterface):
             if inside is not None:
                 msg_env = msg_env * inside
             msg_wigner_inv_envelope = msg_wigner_inv * msg_env.reshape(-1, 1, 1)
-        msg_x_edge = torch.cat(
-            (self.distance_expansion_message(msg_dist), msg_source, msg_target),
-            dim=1,
+        msg_x_edge = edge_features(
+            self.distance_expansion_message(msg_dist), msg_species
         )
         msg_graph = msg_edge_index, msg_x_edge, msg_wigner, msg_wigner_inv_envelope
         return readout_graph, msg_graph, readout_ids
@@ -1554,6 +1586,7 @@ class Hessian_Head(nn.Module, HeadInterface):
         wigner_inv,
         *,
         subset_graph=False,
+        segments=None,
     ):
         from fairchem.core.frozen_hip.readout import edge_irreps
 
@@ -1565,6 +1598,7 @@ class Hessian_Head(nn.Module, HeadInterface):
             wigner,
             wigner_inv,
             subset_graph=subset_graph,
+            segments=segments,
         )
 
     def forward(
@@ -1593,6 +1627,38 @@ class Hessian_Head(nn.Module, HeadInterface):
         node_embedding = self.input_projection(node_embedding)
 
         msg_edge_index, msg_x_edge, msg_wigner, msg_wigner_inv_envelope = msg_graph
+        message_segments = readout_segments = None
+        if getattr(self, "tuned_edge_kernels", False) and getattr(
+            self, "edge_mixed_precision", False
+        ):
+            from fairchem.core.frozen_hip.radial_segmented import (
+                radial_target_offsets,
+                reciprocal_indices,
+            )
+
+            nodes = data.pos.shape[0]
+
+            def segments_for(edges, subset):
+                if edges.shape[1] < 32768:
+                    return None
+                ptr = radial_target_offsets(edges, nodes)
+                reverse = reciprocal_indices(edges, nodes) if subset else None
+                return ptr, reverse
+
+            message_subset = self.message_cutoff_hessian is not None and not getattr(
+                self, "complete_message_graph", False
+            )
+            message_segments = segments_for(
+                msg_edge_index,
+                message_subset
+                or (msg_edge_index is readout_edge_index and readout_ids is not None),
+            )
+            if getattr(self, "projected_readout", False):
+                readout_segments = (
+                    message_segments
+                    if msg_edge_index is readout_edge_index
+                    else segments_for(readout_edge_index, readout_ids is not None)
+                )
         for layer_idx, block in enumerate(self.blocks):
             with record_function(f"hessian message passing {layer_idx}"):
                 node_embedding = block(
@@ -1602,6 +1668,7 @@ class Hessian_Head(nn.Module, HeadInterface):
                     msg_wigner,
                     msg_wigner_inv_envelope,
                     total_atoms_across_gp_ranks=data.pos.shape[0],
+                    segments=message_segments,
                 )
 
         node_embedding = self.norm(node_embedding)
@@ -1613,6 +1680,7 @@ class Hessian_Head(nn.Module, HeadInterface):
                 wigner,
                 wigner_inv_envelope,
                 subset_graph=readout_ids is not None,
+                segments=readout_segments,
             )
         else:
             edge_features = self.edge_readout.forward_messages(
