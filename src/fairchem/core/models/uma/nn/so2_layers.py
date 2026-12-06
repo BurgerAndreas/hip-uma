@@ -66,13 +66,14 @@ class SO2_m_Conv(torch.nn.Module):
     def forward(self, x_m: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         x_m = self.fc(x_m)
         x_r_0, x_i_0, x_r_1, x_i_1 = x_m.reshape(
-            x_m.shape[0], -1, self.out_channels_half
+            x_m.shape[0], 4, self.out_channels_half
         ).split(1, dim=1)
         x_m_r = x_r_0 - x_i_1  # x_r[:, 0] - x_i[:, 1]
         x_m_i = x_r_1 + x_i_0  # x_r[:, 1] + x_i[:, 0]
+        num_l = self.out_channels_half // self.m_output_channels
         return (
-            x_m_r.view(x_m.shape[0], -1, self.m_output_channels),
-            x_m_i.view(x_m.shape[0], -1, self.m_output_channels),
+            x_m_r.view(x_m.shape[0], num_l, self.m_output_channels),
+            x_m_i.view(x_m.shape[0], num_l, self.m_output_channels),
         )
 
 
@@ -254,7 +255,7 @@ class SO2_Conv1_WithRadialBlock(torch.nn.Module):
         num_edges = x.shape[0]
 
         # m=0: apply radial, linear, split gating
-        x_0 = x_by_m[0].view(num_edges, -1) * x_edge_by_m[0]
+        x_0 = x_by_m[0].flatten(1) * x_edge_by_m[0]
         x_0 = self.fc_m0(x_0)
         x_0_extra, x_0 = x_0.split(
             (
@@ -263,11 +264,11 @@ class SO2_Conv1_WithRadialBlock(torch.nn.Module):
             ),
             -1,
         )
-        out = [x_0.view(num_edges, -1, self.m_output_channels)]
+        out = [x_0.view(num_edges, self.lmax + 1, self.m_output_channels)]
 
         # m>0: apply radial, block GEMM
         for m in range(1, self.mmax + 1):
-            x_m = x_by_m[m].view(num_edges, 2, -1)
+            x_m = x_by_m[m].view(num_edges, 2, self.edge_split_sizes[m])
             x_m = x_m * x_edge_by_m[m].unsqueeze(1)
             x_m = self.so2_m_conv[m - 1](x_m)
             out.extend(x_m)
@@ -345,15 +346,15 @@ class SO2_Conv2_InternalBlock(torch.nn.Module):
         num_edges = x.shape[0]
 
         # m=0: just linear
-        x_0 = x_by_m[0].view(num_edges, -1)
+        x_0 = x_by_m[0].flatten(1)
         x_0 = self.fc_m0(x_0)
-        out = [x_0.view(num_edges, -1, self.m_output_channels)]
+        out = [x_0.view(num_edges, self.lmax + 1, self.m_output_channels)]
 
         # m>0: block GEMM
         for m in range(1, self.mmax + 1):
-            x_m = x_by_m[m].view(num_edges, 2, -1)
-            x_m = self.so2_m_conv[m - 1](x_m)
-            out.extend(x_m)
+            block = self.so2_m_conv[m - 1]
+            x_m = x_by_m[m].view(num_edges, 2, block.in_size)
+            out.extend(block(x_m))
 
         return torch.cat(out, dim=1)
 
@@ -525,7 +526,7 @@ class SO2_Convolution(torch.nn.Module):
 
         num_edges = x.shape[0]
         # Compute m=0 coefficients separately since they only have real values (no imaginary)
-        x_0 = x_by_m[0].view(num_edges, -1)
+        x_0 = x_by_m[0].flatten(1)
         if x_edge is not None:
             x_0 = x_0 * x_edge_by_m[0]
         x_0 = self.fc_m0(x_0)
@@ -540,11 +541,11 @@ class SO2_Convolution(torch.nn.Module):
                 -1,
             )
 
-        out = [x_0.view(num_edges, -1, self.m_output_channels)]  # m0
+        out = [x_0.view(num_edges, self.lmax + 1, self.m_output_channels)]  # m0
 
         # Compute the values for the m > 0 coefficients
         for m in range(1, self.mmax + 1):
-            x_m = x_by_m[m].view(num_edges, 2, -1)
+            x_m = x_by_m[m].view(num_edges, 2, self.edge_split_sizes[m])
             if x_edge is not None:
                 x_m = x_m * x_edge_by_m[m].unsqueeze(1)
             x_m = self.so2_m_conv[m - 1](x_m)

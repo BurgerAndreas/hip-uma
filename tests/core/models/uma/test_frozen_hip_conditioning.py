@@ -66,6 +66,23 @@ def test_enable_preserves_random_stream_and_is_idempotent():
     assert head.hip_charge_spin is original
 
 
+def test_intensive_conditioning_reuses_atom_counts(monkeypatch):
+    module = ChargeSpinConditioning(4, mode="intensive_bounded")
+    nn.init.normal_(module.network[-1].weight, std=0.1)
+    features = torch.randn(5, 9, 4)
+    charge = torch.tensor([-2, 0, 3])
+    spin = torch.tensor([1, 1, 3])
+    batch = torch.tensor([0, 0, 2, 2, 2])
+    expected = module(features, charge, spin, batch)
+
+    def unexpected_bincount(*args, **kwargs):
+        pytest.fail("Explicit atom counts must bypass bincount")
+
+    monkeypatch.setattr(torch, "bincount", unexpected_bincount)
+    actual = module(features, charge, spin, batch, natoms=torch.tensor([2, 0, 3]))
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_training_and_state_roundtrip():
     torch.manual_seed(7)
     module = ChargeSpinConditioning(4)

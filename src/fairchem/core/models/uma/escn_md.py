@@ -550,13 +550,14 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
         return x_message_prime
 
     def _get_rotmat_and_wigner(
-        self, edge_distance_vecs: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        self, edge_distance_vecs: torch.Tensor, gamma: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.use_quaternion_wigner:
             with record_function("obtain rotmat wigner quaternion"):
                 wigner, wigner_inv = axis_angle_wigner_hybrid(
                     edge_distance_vecs,
                     self.lmax,
+                    gamma=gamma,
                     coeffs=self.wigner_data.coeffs,
                     U_blocks=self.wigner_data.U_blocks,
                     custom_kernels=self.wigner_data.custom_kernels,
@@ -568,7 +569,7 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
             ]
 
             with record_function("obtain rotmat wigner original"):
-                euler_angles = init_edge_rot_euler_angles(edge_distance_vecs)
+                euler_angles = init_edge_rot_euler_angles(edge_distance_vecs, gamma)
                 wigner = eulers_to_wigner(
                     euler_angles,
                     0,
@@ -1362,9 +1363,22 @@ class Hessian_Head(nn.Module, HeadInterface):
             raise RuntimeError("Hessian_Head backbone reference is no longer valid")
         return backbone
 
-    def _hessian_edge_features(
-        self, data: AtomicData, emb: dict[str, torch.Tensor]
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _hessian_wigner(
+        self, vectors, distances, coefficient_index, *, fused, gamma=None, cutoff=None
+    ):
+        if fused:
+            from fairchem.core.frozen_hip.wigner import frozen_wigner
+
+            wigner, wigner_inv = frozen_wigner(
+                self, vectors, distances, gamma=gamma, cutoff=cutoff
+            )
+        else:
+            wigner, wigner_inv = self.backbone._get_rotmat_and_wigner(vectors, gamma)
+        return self.backend.prepare_wigner(
+            wigner, wigner_inv, self.backbone.mappingReduced, coefficient_index
+        )
+
+    def _hessian_edge_features(self, data: AtomicData):
         add_hessian_graph_batch(
             data,
             cutoff=self.cutoff_hessian,
@@ -1378,113 +1392,180 @@ class Hessian_Head(nn.Module, HeadInterface):
             getattr(self, "readout_radial_mode", "gaussian") == "inverse_distance"
         )
         fused_wigner = getattr(self, "fused_wigner", False) and not use_invr
-        if fused_wigner:
-            from fairchem.core.frozen_hip.wigner import frozen_wigner
+        complete_message_graph = getattr(self, "complete_message_graph", False)
+        distances = data.edge_distance_hessian
+        vectors = data.edge_distance_vec_hessian
+        edge_index = data.edge_index_hessian
+        readout_ids = gamma = readout_gamma = None
+        message_cutoff = self.message_cutoff_hessian
+        # Inverse-distance envelopes have a nonzero tail. Grouped experts
+        # and tuned message kernels without an explicit cutoff need full pairs.
+        if (
+            self.cutoff_hessian is not None
+            and getattr(self, "sparse_readout", True)
+            and os.environ.get("HIP_UMA_SPARSE_READOUT", "0") == "1"
+            and getattr(self, "projected_readout", False)
+            and not complete_message_graph
+            and not use_invr
+            and not hasattr(self, "hip_mole_router")
+            and not (
+                message_cutoff is None
+                and any(
+                    getattr(block.edge_wise.so2_conv_1, "hip_tuned_edge_kernels", False)
+                    for block in self.blocks
+                )
+            )
+        ):
+            active = torch.nonzero(
+                distances < self.cutoff_hessian, as_tuple=False
+            ).reshape(-1)
+            if active.numel() < distances.numel():
+                readout_ids = active
+                # Preserve the dense roll draw even when no edge is active.
+                if fused_wigner:
+                    gamma = torch.rand(distances.numel(), device=vectors.device) * (
+                        2 * torch.pi
+                    )
+                else:
+                    gamma = (
+                        torch.rand(
+                            distances.numel(),
+                            dtype=vectors.dtype,
+                            device=vectors.device,
+                        )
+                        * 2
+                        * torch.pi
+                    )
+                readout_gamma = gamma[readout_ids]
+                distances = distances[readout_ids]
+                vectors = vectors[readout_ids]
+                edge_index = edge_index[:, readout_ids]
 
-            wigner, wigner_inv = frozen_wigner(
-                self, data.edge_distance_vec_hessian, data.edge_distance_hessian
-            )
-        else:
-            wigner, wigner_inv = self.backbone._get_rotmat_and_wigner(
-                data.edge_distance_vec_hessian
-            )
         coefficient_index = (
             self.backbone.coefficient_index
             if self.backbone.mmax != self.backbone.lmax
             else None
         )
-        wigner, wigner_inv = self.backend.prepare_wigner(
-            wigner,
-            wigner_inv,
-            self.backbone.mappingReduced,
+        wigner, wigner_inv = self._hessian_wigner(
+            vectors,
+            distances,
             coefficient_index,
+            fused=fused_wigner,
+            gamma=readout_gamma,
         )
-
+        wigner_inv_envelope = wigner_inv
         if not fused_wigner:
             if use_invr:
                 edge_envelope = inverse_r3_envelope(
-                    data.edge_distance_hessian,
+                    distances,
                     getattr(self, "readout_envelope_scale", 6.0),
-                ).reshape(-1, 1, 1)
-            else:
-                dist_scaled = (data.edge_distance_hessian / self.cutoff_hessian).clamp(
-                    max=1.0
                 )
-                edge_envelope = self.backbone.envelope(dist_scaled).reshape(-1, 1, 1)
-        edge_distance_embedding = self.distance_expansion_hessian(
-            data.edge_distance_hessian
-        )
+            else:
+                edge_envelope = self.backbone.envelope(
+                    (distances / self.cutoff_hessian).clamp(max=1.0)
+                )
+            wigner_inv_envelope = wigner_inv * edge_envelope.reshape(-1, 1, 1)
+
         atomic_numbers_full = data.get("atomic_numbers_full", data.atomic_numbers)
         source_embedding = self.backbone.source_embedding(
-            atomic_numbers_full[data.edge_index_hessian[0]]
+            atomic_numbers_full[edge_index[0]]
         )
         target_embedding = self.backbone.target_embedding(
-            atomic_numbers_full[data.edge_index_hessian[1]]
+            atomic_numbers_full[edge_index[1]]
         )
         x_edge = torch.cat(
-            (edge_distance_embedding, source_embedding, target_embedding),
-            dim=1,
-        )
-        wigner_inv_envelope = wigner_inv if fused_wigner else wigner_inv * edge_envelope
-        if self.message_cutoff_hessian is None:
-            return x_edge, wigner, wigner_inv_envelope, None
-
-        msg_mask = data.edge_distance_hessian < self.message_cutoff_hessian
-        if getattr(self, "complete_message_graph", False):
-            # Keep every pair in the message blocks. The envelope is zero at
-            # and beyond the cut-off, so the result equals the masked graph,
-            # and kernels that need complete graphs stay valid.
-            inside = msg_mask
-            msg_mask = slice(None)
-        else:
-            inside = None
-        msg_edge_index = data.edge_index_hessian[:, msg_mask]
-        msg_dist = data.edge_distance_hessian[msg_mask]
-        if fused_wigner:
-            from fairchem.core.frozen_hip.wigner import frozen_wigner
-
-            msg_wigner, msg_wigner_inv = frozen_wigner(
-                self,
-                data.edge_distance_vec_hessian[msg_mask],
-                msg_dist,
-                cutoff=self.message_cutoff_hessian,
-            )
-            msg_wigner, msg_wigner_inv_envelope = self.backend.prepare_wigner(
-                msg_wigner,
-                msg_wigner_inv,
-                self.backbone.mappingReduced,
-                coefficient_index,
-            )
-        else:
-            msg_wigner = wigner[msg_mask]
-            msg_env = self.backbone.envelope(
-                (msg_dist / self.message_cutoff_hessian).clamp(max=1.0)
-            )
-            if inside is not None:
-                msg_env = msg_env * inside
-            msg_env = msg_env.reshape(-1, 1, 1)
-            msg_wigner_inv_envelope = wigner_inv[msg_mask] * msg_env
-        msg_x_edge = torch.cat(
             (
-                self.distance_expansion_message(msg_dist),
-                source_embedding[msg_mask],
-                target_embedding[msg_mask],
+                self.distance_expansion_hessian(distances),
+                source_embedding,
+                target_embedding,
             ),
             dim=1,
         )
-        return (
-            x_edge,
-            wigner,
-            wigner_inv_envelope,
-            (msg_edge_index, msg_x_edge, msg_wigner, msg_wigner_inv_envelope),
+        readout_graph = edge_index, x_edge, wigner, wigner_inv_envelope
+        if message_cutoff is None:
+            return readout_graph, readout_graph, readout_ids
+
+        # Filter the compact readout graph directly when it contains every
+        # message edge. A larger message cutoff needs the original edge IDs.
+        reuse_readout = readout_ids is None or message_cutoff <= self.cutoff_hessian
+        msg_distances = distances if reuse_readout else data.edge_distance_hessian
+        inside = None
+        msg_ids: slice | torch.Tensor = slice(None)
+        if complete_message_graph:
+            # Keep every pair in the message blocks. The envelope is zero at
+            # and beyond the cut-off, so the result equals the masked graph,
+            # and kernels that need complete graphs stay valid.
+            inside = msg_distances < message_cutoff
+        elif readout_ids is None or message_cutoff != self.cutoff_hessian:
+            msg_ids = torch.nonzero(
+                msg_distances < message_cutoff, as_tuple=False
+            ).reshape(-1)
+        msg_dist = msg_distances[msg_ids]
+        if reuse_readout:
+            msg_edge_index = edge_index[:, msg_ids]
+            msg_source = source_embedding[msg_ids]
+            msg_target = target_embedding[msg_ids]
+        else:
+            msg_edge_index = data.edge_index_hessian[:, msg_ids]
+            msg_source = self.backbone.source_embedding(
+                atomic_numbers_full[msg_edge_index[0]]
+            )
+            msg_target = self.backbone.target_embedding(
+                atomic_numbers_full[msg_edge_index[1]]
+            )
+
+        if fused_wigner:
+            msg_vectors = vectors if reuse_readout else data.edge_distance_vec_hessian
+            msg_wigner, msg_wigner_inv_envelope = self._hessian_wigner(
+                msg_vectors[msg_ids],
+                msg_dist,
+                coefficient_index,
+                fused=True,
+                cutoff=message_cutoff,
+            )
+        else:
+            if reuse_readout:
+                msg_wigner, msg_wigner_inv = wigner[msg_ids], wigner_inv[msg_ids]
+            else:
+                msg_wigner, msg_wigner_inv = self._hessian_wigner(
+                    data.edge_distance_vec_hessian[msg_ids],
+                    msg_dist,
+                    coefficient_index,
+                    fused=False,
+                    gamma=gamma[msg_ids],
+                )
+            msg_env = self.backbone.envelope((msg_dist / message_cutoff).clamp(max=1.0))
+            if inside is not None:
+                msg_env = msg_env * inside
+            msg_wigner_inv_envelope = msg_wigner_inv * msg_env.reshape(-1, 1, 1)
+        msg_x_edge = torch.cat(
+            (self.distance_expansion_message(msg_dist), msg_source, msg_target),
+            dim=1,
         )
+        msg_graph = msg_edge_index, msg_x_edge, msg_wigner, msg_wigner_inv_envelope
+        return readout_graph, msg_graph, readout_ids
 
     def projected_edge_irreps(
-        self, node_embedding, x_edge, edge_index, wigner, wigner_inv
+        self,
+        node_embedding,
+        x_edge,
+        edge_index,
+        wigner,
+        wigner_inv,
+        *,
+        subset_graph=False,
     ):
         from fairchem.core.frozen_hip.readout import edge_irreps
 
-        return edge_irreps(self, node_embedding, x_edge, edge_index, wigner, wigner_inv)
+        return edge_irreps(
+            self,
+            node_embedding,
+            x_edge,
+            edge_index,
+            wigner,
+            wigner_inv,
+            subset_graph=subset_graph,
+        )
 
     def forward(
         self, data: AtomicData, emb: dict[str, torch.Tensor]
@@ -1496,9 +1577,8 @@ class Hessian_Head(nn.Module, HeadInterface):
             from fairchem.core.frozen_hip.mole import prepare_head_mole
 
             prepare_head_mole(self, data)
-        x_edge, wigner, wigner_inv_envelope, msg_graph = self._hessian_edge_features(
-            data, emb
-        )
+        readout_graph, msg_graph, readout_ids = self._hessian_edge_features(data)
+        readout_edge_index, x_edge, wigner, wigner_inv_envelope = readout_graph
         if getattr(self, "requires_mole_routing", True):
             self.backbone.set_MOLE_sizes(
                 nsystems=data.natoms.numel(),
@@ -1508,18 +1588,11 @@ class Hessian_Head(nn.Module, HeadInterface):
         node_embedding = emb["node_embedding"].clone()
         if hasattr(self, "hip_charge_spin"):
             node_embedding = self.hip_charge_spin(
-                node_embedding, data.charge, data.spin, data.batch
+                node_embedding, data.charge, data.spin, data.batch, natoms=data.natoms
             )
         node_embedding = self.input_projection(node_embedding)
 
-        if msg_graph is not None:
-            msg_edge_index, msg_x_edge, msg_wigner, msg_wigner_inv_envelope = msg_graph
-        else:
-            msg_edge_index = data.edge_index_hessian
-            msg_x_edge = x_edge
-            msg_wigner = wigner
-            msg_wigner_inv_envelope = wigner_inv_envelope
-
+        msg_edge_index, msg_x_edge, msg_wigner, msg_wigner_inv_envelope = msg_graph
         for layer_idx, block in enumerate(self.blocks):
             with record_function(f"hessian message passing {layer_idx}"):
                 node_embedding = block(
@@ -1532,21 +1605,20 @@ class Hessian_Head(nn.Module, HeadInterface):
                 )
 
         node_embedding = self.norm(node_embedding)
-        node_l012 = get_l_component_range(node_embedding, l_min=0, l_max=2)
-        node_irreps = self.node_projection(node_l012).squeeze(-1)
         if getattr(self, "projected_readout", False):
             edge_irreps = self.projected_edge_irreps(
                 node_embedding,
                 x_edge,
-                data.edge_index_hessian,
+                readout_edge_index,
                 wigner,
                 wigner_inv_envelope,
+                subset_graph=readout_ids is not None,
             )
         else:
             edge_features = self.edge_readout.forward_messages(
                 node_embedding,
                 x_edge,
-                data.edge_index_hessian,
+                readout_edge_index,
                 wigner,
                 wigner_inv_envelope,
                 total_atoms_across_gp_ranks=data.pos.shape[0],
@@ -1557,6 +1629,16 @@ class Hessian_Head(nn.Module, HeadInterface):
             device=edge_irreps.device, dtype=edge_irreps.dtype
         )
         edge_blocks = irreps_to_cartesian_matrix(edge_irreps, basis)
+        if readout_ids is not None:
+            from fairchem.core.frozen_hip.readout import restore_bias_blocks
+
+            edge_blocks = restore_bias_blocks(
+                edge_blocks,
+                self.edge_projection.bias,
+                basis,
+                data.edge_distance_hessian.numel(),
+                readout_ids,
+            )
         if getattr(self, "structural_asr", False):
             # Enforce exact blockwise ASR: H_ii = -sum_{j != i} H_sym_ij.
             # Diagonal assembly uses N + N.T, so N = -0.5 * row_sum yields H_ii = -row_sum.
@@ -1568,6 +1650,8 @@ class Hessian_Head(nn.Module, HeadInterface):
             )
             node_blocks = -0.5 * row_sum
         else:
+            node_l012 = get_l_component_range(node_embedding, l_min=0, l_max=2)
+            node_irreps = self.node_projection(node_l012).squeeze(-1)
             node_blocks = irreps_to_cartesian_matrix(node_irreps, basis)
         if hasattr(data, "hip_pair_targets"):
             return {"edge_blocks": edge_blocks, "node_blocks": node_blocks}
