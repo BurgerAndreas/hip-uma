@@ -118,7 +118,7 @@ def radius_hessian_graph_batch(
 ]:
     """Build an unpruned cutoff Hessian graph with FairChem graph generation."""
     _reject_graph_parallel(data)
-    pbc = data.pbc if use_pbc else torch.zeros_like(data.pbc, dtype=torch.bool)
+    pbc = data.pbc if use_pbc else False
     graph = generate_graph(
         data,
         cutoff=cutoff,

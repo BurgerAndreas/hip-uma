@@ -8,9 +8,11 @@ LICENSE file in the root directory of this source tree.
 from __future__ import annotations
 
 import math
+from typing import NamedTuple
 
 import torch
 import torch.nn as nn
+from torch.nn import functional as F
 
 
 @torch.jit.script
@@ -58,6 +60,14 @@ class GaussianSmearing(torch.nn.Module):
         return torch.exp(self.coeff * torch.pow(dist, 2))
 
 
+class SpeciesRadialInput(NamedTuple):
+    gaussian: torch.Tensor
+    source: torch.Tensor
+    target: torch.Tensor
+    source_embedding: torch.Tensor
+    target_embedding: torch.Tensor
+
+
 class RadialMLP(nn.Module):
     """
     Contruct a radial function (linear layers + layer normalization + SiLU) given a list of channels
@@ -82,5 +92,31 @@ class RadialMLP(nn.Module):
 
         self.net = nn.Sequential(*modules)
 
-    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        return self.net(inputs)
+    def forward(self, inputs: torch.Tensor | SpeciesRadialInput) -> torch.Tensor:
+        if isinstance(inputs, torch.Tensor):
+            return self.net(inputs)
+
+        gaussian, source, target, source_embedding, target_embedding = inputs
+        first = self.net[0]
+        distance_weight, source_weight, target_weight = first.weight.split(
+            (
+                gaussian.shape[-1],
+                source_embedding.shape[-1],
+                target_embedding.shape[-1],
+            ),
+            dim=1,
+        )
+        source_table = F.linear(source_embedding, source_weight)
+        target_table = F.linear(target_embedding, target_weight)
+        hidden = F.linear(gaussian, distance_weight, first.bias)
+        if hidden.is_cuda:
+            from fairchem.core.frozen_hip.radial_species import (
+                add_species,
+            )
+
+            hidden = add_species(hidden, source_table, target_table, source, target)
+        else:
+            hidden = hidden + source_table[source] + target_table[target]
+        for layer in tuple(self.net)[1:]:
+            hidden = layer(hidden)
+        return hidden

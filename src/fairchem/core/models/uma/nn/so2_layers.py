@@ -509,6 +509,19 @@ class SO2_Convolution(torch.nn.Module):
             mod.fc.in_features for mod in self.so2_m_conv
         ]
 
+    def forward_modal(self, modes, *, packed=False):
+        """Apply the internal convolution directly to the activated modal groups."""
+        edges = modes[0].shape[0]
+        scalar = self.fc_m0(modes[0].flatten(1))
+        out = [scalar.reshape(edges, self.lmax + 1, self.m_output_channels)]
+        for block, mode in zip(self.so2_m_conv, modes[1:], strict=True):
+            inputs = mode.flatten(2)
+            if packed:
+                out.append(block(inputs, modal=True))
+            else:
+                out.extend(block(inputs))
+        return tuple(out) if packed else torch.cat(out, dim=1)
+
     def forward(
         self,
         x: torch.Tensor,

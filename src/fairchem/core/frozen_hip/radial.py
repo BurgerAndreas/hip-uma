@@ -17,6 +17,7 @@ from torch.library import triton_op, wrap_triton
 from fairchem.core.frozen_hip.scatter import _m_order
 
 _KERNEL_CONFIG = {"channel_tile": 64}
+_UNUSED_MODAL_STRIDES = (0,) * 9
 
 
 def configure_radial_tile(tile):
@@ -46,7 +47,18 @@ def _dot(X, W, atom, edge, channel, mask, C: tl.constexpr, ROW):
 
 @triton.jit
 def _forward(
-    X, W, EDGES, R, OUT, E, C: tl.constexpr, BC: tl.constexpr, GRID: tl.constexpr
+    X,
+    W,
+    EDGES,
+    R,
+    OUT,
+    E,
+    C: tl.constexpr,
+    BC: tl.constexpr,
+    GRID: tl.constexpr,
+    OUT1=None,
+    OUT2=None,
+    SPLIT: tl.constexpr = False,
 ):
     e = tl.program_id(0).to(tl.int64)
     c = tl.program_id(1) * BC + tl.arange(0, BC)
@@ -57,22 +69,45 @@ def _forward(
         atom = tl.where(c < C, source, target)
         channel = c % C
         for l in tl.static_range(9):
-            m = _m_order(l)
+            m = (0, 5, 1, 3, 8, 6, 2, 4, 7)[l]
             value = _dot(X, W, atom, e, channel, mask, C, l)
             radial = tl.load(R + (e * 6 + _radial_row(m)) * (2 * C) + c, mask, 0)
-            tl.store(OUT + (e * 9 + m) * (2 * C) + c, value * radial, mask)
+            if SPLIT and m >= 7:
+                tl.store(OUT2 + (e * 2 + m - 7) * (2 * C) + c, value * radial, mask)
+            elif SPLIT and m >= 3:
+                tl.store(OUT1 + (e * 4 + m - 3) * (2 * C) + c, value * radial, mask)
+            else:
+                width = 3 if SPLIT else 9
+                tl.store(OUT + (e * width + m) * (2 * C) + c, value * radial, mask)
         e += GRID
 
 
 @triton.jit
 def _load_modal_gradient(
-    G, G1, G2, edge, component, channel, mask, C: tl.constexpr, SPLIT: tl.constexpr
+    G,
+    G1,
+    G2,
+    edge,
+    component,
+    channel,
+    mask,
+    C: tl.constexpr,
+    SPLIT: tl.constexpr,
+    strides,
 ):
     if SPLIT:
         pointer = tl.where(component < 3, G, tl.where(component < 7, G1, G2))
-        width = tl.where(component < 3, 3, tl.where(component < 7, 4, 2))
         local = component - tl.where(component < 3, 0, tl.where(component < 7, 3, 7))
-        offset = (edge * width + local) * (2 * C) + channel
+        se = tl.where(
+            component < 3, strides[0], tl.where(component < 7, strides[3], strides[6])
+        )
+        sm = tl.where(
+            component < 3, strides[1], tl.where(component < 7, strides[4], strides[7])
+        )
+        sc = tl.where(
+            component < 3, strides[2], tl.where(component < 7, strides[5], strides[8])
+        )
+        offset = edge * se + local * sm + channel * sc
     else:
         pointer = G
         offset = (edge * 9 + component) * (2 * C) + channel
@@ -90,10 +125,30 @@ def _backward_radial(
     C: tl.constexpr,
     BC: tl.constexpr,
     GRID: tl.constexpr,
-    G1=None,
-    G2=None,
-    SPLIT: tl.constexpr = False,
+    G1,
+    G2,
+    SPLIT: tl.constexpr,
+    S0_EDGE,
+    S0_MODE,
+    S0_CHANNEL,
+    S1_EDGE,
+    S1_MODE,
+    S1_CHANNEL,
+    S2_EDGE,
+    S2_MODE,
+    S2_CHANNEL,
 ):
+    strides = (
+        S0_EDGE,
+        S0_MODE,
+        S0_CHANNEL,
+        S1_EDGE,
+        S1_MODE,
+        S1_CHANNEL,
+        S2_EDGE,
+        S2_MODE,
+        S2_CHANNEL,
+    )
     e = tl.program_id(0).to(tl.int64)
     c = tl.program_id(1) * BC + tl.arange(0, BC)
     mask = c < 2 * C
@@ -107,13 +162,13 @@ def _backward_radial(
             l = (0, 2, 6, 3, 7, 8)[r]
             m = _m_order(l)
             value = _dot(X, W, atom, e, channel, mask, C, l)
-            grad = _load_modal_gradient(G, G1, G2, e, m, c, mask, C, SPLIT)
+            grad = _load_modal_gradient(G, G1, G2, e, m, c, mask, C, SPLIT, strides)
             result = value * grad
             if r >= 3:
                 other = (1, 5, 4)[r - 3]
                 value = _dot(X, W, atom, e, channel, mask, C, other)
                 grad = _load_modal_gradient(
-                    G, G1, G2, e, _m_order(other), c, mask, C, SPLIT
+                    G, G1, G2, e, _m_order(other), c, mask, C, SPLIT, strides
                 )
                 result += value * grad
             tl.store(DR + (e * 6 + r) * (2 * C) + c, result, mask)
@@ -131,10 +186,30 @@ def _backward_node(
     C: tl.constexpr,
     BC: tl.constexpr,
     GRID: tl.constexpr,
-    G1=None,
-    G2=None,
-    SPLIT: tl.constexpr = False,
+    G1,
+    G2,
+    SPLIT: tl.constexpr,
+    S0_EDGE,
+    S0_MODE,
+    S0_CHANNEL,
+    S1_EDGE,
+    S1_MODE,
+    S1_CHANNEL,
+    S2_EDGE,
+    S2_MODE,
+    S2_CHANNEL,
 ):
+    strides = (
+        S0_EDGE,
+        S0_MODE,
+        S0_CHANNEL,
+        S1_EDGE,
+        S1_MODE,
+        S1_CHANNEL,
+        S2_EDGE,
+        S2_MODE,
+        S2_CHANNEL,
+    )
     e = tl.program_id(0).to(tl.int64)
     c = tl.program_id(1) * BC + tl.arange(0, BC)
     mask = c < 2 * C
@@ -155,9 +230,9 @@ def _backward_node(
                     radial = tl.load(
                         R + (e * 6 + _radial_row(m)) * (2 * C) + c, mask, 0
                     ).to(tl.float32)
-                    grad = _load_modal_gradient(G, G1, G2, e, m, c, mask, C, SPLIT).to(
-                        tl.float32
-                    )
+                    grad = _load_modal_gradient(
+                        G, G1, G2, e, m, c, mask, C, SPLIT, strides
+                    ).to(tl.float32)
                     result += w * (radial * grad)
             tl.atomic_add(
                 DX + (atom * 9 + l) * C + channel, result, mask, sem="relaxed"
@@ -173,7 +248,19 @@ def radial_gather(
     out = x.new_empty((e, 9, 2 * c))
     tile = _KERNEL_CONFIG["channel_tile"]
     wrap_triton(_forward)[(min(max(e, 1), 8192), triton.cdiv(2 * c, tile))](
-        x, w, edges, radial, out, e, c, tile, 8192, num_warps=tile // 32
+        x,
+        w,
+        edges,
+        radial,
+        out,
+        e,
+        c,
+        tile,
+        8192,
+        None,
+        None,
+        False,
+        num_warps=tile // 32,
     )
     return out
 
@@ -202,9 +289,10 @@ def radial_gather_grad(
         c,
         tile,
         8192,
-        G1=gradient,
-        G2=gradient,
-        SPLIT=False,
+        gradient,
+        gradient,
+        False,
+        *_UNUSED_MODAL_STRIDES,
         num_warps=tile // 32,
     )
     if need_x:
@@ -218,9 +306,10 @@ def radial_gather_grad(
             c,
             tile,
             8192,
-            G1=gradient,
-            G2=gradient,
-            SPLIT=False,
+            gradient,
+            gradient,
+            False,
+            *_UNUSED_MODAL_STRIDES,
             num_warps=tile // 32,
         )
     return dx, dr
@@ -261,12 +350,31 @@ def fused_radial_gather(x, edges, w, radial):
     )
 
 
-def radial_convolution(convolution, x, edges, w, edge_features, *, subset_graph=False):
+def radial_convolution(
+    convolution,
+    x,
+    edges,
+    w,
+    edge_features,
+    *,
+    subset_graph=False,
+    segments=None,
+    modal=False,
+):
     """Keep the original trainable convolution after fused radial gathering."""
     if getattr(convolution, "edge_mixed_precision", False):
         from fairchem.core.frozen_hip.edge_precision import radial_convolution as mixed
 
-        return mixed(convolution, x, edges, w, edge_features, subset_graph=subset_graph)
+        return mixed(
+            convolution,
+            x,
+            edges,
+            w,
+            edge_features,
+            subset_graph=subset_graph,
+            segments=segments,
+            modal=modal,
+        )
     radial = convolution.rad_func(edge_features)
     messages = fused_radial_gather(x, edges, w, radial)
     parts = messages.split(convolution.m_split_sizes, dim=1)

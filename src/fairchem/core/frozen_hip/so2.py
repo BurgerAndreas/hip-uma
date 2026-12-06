@@ -17,7 +17,7 @@ from torch.nn import functional as F
 from fairchem.core.models.uma.nn.so2_layers import SO2_m_Conv
 
 
-def _forward(self, inputs):
+def _forward(self, inputs, *, modal=False):
     real, imaginary = self.fc.weight.split(self.out_channels_half, dim=0)
     # Rebuild through autograd on every call. Inference weight caches are unsafe
     # when the optimizer changes these trainable parameters.
@@ -32,7 +32,8 @@ def _forward(self, inputs):
         operation = linear
     output = operation(inputs.flatten(1), weight)
     num_l = self.out_channels_half // self.m_output_channels
-    return output.reshape(inputs.shape[0], 2, num_l, self.m_output_channels).unbind(1)
+    output = output.reshape(inputs.shape[0], 2, num_l, self.m_output_channels)
+    return output if modal else output.unbind(1)
 
 
 def enable_block_so2(head, enabled=True):

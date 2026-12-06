@@ -179,7 +179,7 @@ def radius_graph_pbc(
     radius,
     max_num_neighbors_threshold,
     enforce_max_neighbors_strictly: bool = False,
-    pbc: torch.Tensor | None = None,
+    pbc: torch.Tensor | bool | None = None,
 ):
     pbc = canonical_pbc(data, pbc)
 
@@ -260,14 +260,17 @@ def radius_graph_pbc(
     # if the required repetitions are very different between images
     # (which they usually are). Changing this to sparse (scatter) operations
     # might be worth the effort if this function becomes a bottleneck.
-    max_rep = [rep_a1.max(), rep_a2.max(), rep_a3.max()]
-
-    # Tensor of unit cells
-    cells_per_dim = [
-        torch.arange(-rep.item(), rep.item() + 1, device=device, dtype=data.cell.dtype)
-        for rep in max_rep
-    ]
-    unit_cell = torch.cartesian_prod(*cells_per_dim)
+    if any(pbc):
+        max_rep = [rep_a1.max(), rep_a2.max(), rep_a3.max()]
+        cells_per_dim = [
+            torch.arange(
+                -rep.item(), rep.item() + 1, device=device, dtype=data.cell.dtype
+            )
+            for rep in max_rep
+        ]
+        unit_cell = torch.cartesian_prod(*cells_per_dim)
+    else:
+        unit_cell = data.cell.new_zeros(1, 3)
     num_cells = len(unit_cell)
     unit_cell_per_atom = unit_cell.view(1, num_cells, 3).repeat(len(index2), 1, 1)
     unit_cell = torch.transpose(unit_cell, 0, 1)
@@ -327,15 +330,18 @@ def radius_graph_pbc(
     return edge_index, unit_cell, num_neighbors_image
 
 
-def canonical_pbc(data, pbc: torch.Tensor | None):
+def canonical_pbc(data, pbc: torch.Tensor | bool | None):
     assert hasattr(data, "pbc"), "AtomicData does not have pbc set"
+    if isinstance(pbc, bool):
+        return [pbc] * 3
     if pbc is None and hasattr(data, "pbc"):
         data.pbc = torch.atleast_2d(data.pbc)
+        flags = data.pbc.cpu()
         pbc = torch.BoolTensor([True, True, True])
         for i in range(3):
-            if not torch.any(data.pbc[:, i]).item():
+            if not torch.any(flags[:, i]):
                 pbc[i] = False
-            elif torch.all(data.pbc[:, i]).item():
+            elif torch.all(flags[:, i]):
                 pbc[i] = True
             else:
                 raise RuntimeError(
@@ -347,6 +353,8 @@ def canonical_pbc(data, pbc: torch.Tensor | None):
     #         logging.warning("PBC provided to radius_graph_pbc differs from data.pbc")
     elif pbc is None:
         pbc = torch.BoolTensor([True, True, True])
+    else:
+        pbc = pbc.cpu()
 
     # We only supports only the same pbc for all systems in the batch
     # so we must check that all pbc are the same if we are given a list of them
@@ -361,7 +369,7 @@ def canonical_pbc(data, pbc: torch.Tensor | None):
     assert isinstance(pbc, torch.Tensor)
     assert pbc.ndim == 1
     assert pbc.shape[0] == 3
-    return list(pbc)
+    return pbc.tolist()
 
 
 def box_size_warning(cell, pos, pbc):
@@ -369,7 +377,7 @@ def box_size_warning(cell, pos, pbc):
         return
     box_size_warning.already_printed = True
     logging.warning(
-        f"PBCv2: graph generation encountered a very large box. The size of the cell is {cell} and min/max positions are {pos.min(),pos.max()}. Performance will be slower than optimal."
+        f"PBCv2: graph generation encountered a very large box. The size of the cell is {cell} and min/max positions are {pos.min(), pos.max()}. Performance will be slower than optimal."
     )
     if any(pbc):
         logging.warning(
@@ -383,7 +391,7 @@ def radius_graph_pbc_v2(
     radius,
     max_num_neighbors_threshold,
     enforce_max_neighbors_strictly: bool = False,
-    pbc: torch.Tensor | None = None,
+    pbc: torch.Tensor | bool | None = None,
 ):
     pbc = canonical_pbc(data, pbc)
 
@@ -404,66 +412,6 @@ def radius_graph_pbc_v2(
     num_atoms = len(data.pos)
     num_atoms_per_image = data.natoms
 
-    # Calculate required number of unit cells in each direction.
-    # Smallest distance between planes separated by a1 is
-    # 1 / ||(a2 x a3) / V||_2, since a2 x a3 is the area of the plane.
-    # Note that the unit cell volume V = a1 * (a2 x a3) and that
-    # (a2 x a3) / V is also the reciprocal primitive vector
-    # (crystallographer's definition).
-
-    cross_a2a3 = torch.cross(data.cell[:, 1], data.cell[:, 2], dim=-1)
-    cell_vol = torch.sum(data.cell[:, 0] * cross_a2a3, dim=-1, keepdim=True)
-
-    if pbc[0]:
-        inv_min_dist_a1 = torch.norm(cross_a2a3 / cell_vol, p=2, dim=-1)
-        rep_a1 = torch.ceil(radius * inv_min_dist_a1)
-    else:
-        rep_a1 = data.cell.new_zeros(batch_size)
-
-    if pbc[1]:
-        cross_a3a1 = torch.cross(data.cell[:, 2], data.cell[:, 0], dim=-1)
-        inv_min_dist_a2 = torch.norm(cross_a3a1 / cell_vol, p=2, dim=-1)
-        rep_a2 = torch.ceil(radius * inv_min_dist_a2)
-    else:
-        rep_a2 = data.cell.new_zeros(batch_size)
-
-    if pbc[2]:
-        cross_a1a2 = torch.cross(data.cell[:, 0], data.cell[:, 1], dim=-1)
-        inv_min_dist_a3 = torch.norm(cross_a1a2 / cell_vol, p=2, dim=-1)
-        rep_a3 = torch.ceil(radius * inv_min_dist_a3)
-    else:
-        rep_a3 = data.cell.new_zeros(batch_size)
-
-    rep = torch.cat([rep_a1.view(-1, 1), rep_a2.view(-1, 1), rep_a3.view(-1, 1)], dim=1)
-    cells_per_image = (
-        (rep[:, 0] * 2 + 1.0) * (rep[:, 1] * 2 + 1.0) * (rep[:, 2] * 2 + 1.0)
-    ).long()
-
-    # Create a tensor of unit cells for each image
-    unit_cell = torch.zeros(
-        torch.sum(cells_per_image), 3, device=device, dtype=data.cell.dtype
-    )
-    offset = 0
-    for i in range(batch_size):
-        cells_x = torch.arange(
-            -rep[i][0], rep[i][0] + 1, device=device, dtype=data.cell.dtype
-        )
-        cells_y = torch.arange(
-            -rep[i][1], rep[i][1] + 1, device=device, dtype=data.cell.dtype
-        )
-        cells_z = torch.arange(
-            -rep[i][2], rep[i][2] + 1, device=device, dtype=data.cell.dtype
-        )
-        unit_cell[offset : cells_per_image[i] + offset] = torch.cartesian_prod(
-            cells_x, cells_y, cells_z
-        )
-        offset = offset + cells_per_image[i]
-
-    # Compute the x, y, z positional offsets for each cell in each image
-    cell_matrix = torch.transpose(data.cell, 1, 2)
-    cell_matrix = torch.repeat_interleave(cell_matrix, cells_per_image, dim=0)
-    pbc_cell_offsets = torch.bmm(cell_matrix, unit_cell.view(-1, 3, 1)).squeeze(-1)
-
     # If node_partition exists, this means we want to generate only a partial graph
     # from a subset of target atoms to the entire set of source atoms
     if hasattr(data, "node_partition"):
@@ -474,35 +422,106 @@ def radius_graph_pbc_v2(
         target_atom_pos = atom_pos
         target_atom_image = data_batch_idxs
 
-    # Compute the position of the source atoms for the edges. There are
-    # more source atoms than target atoms, since the source atoms are
-    # tiled by the PBC cells.
-    num_cells_per_atom = torch.repeat_interleave(cells_per_image, num_atoms_per_image)
-    source_atom_index = torch.repeat_interleave(
-        torch.arange(num_atoms, device=device).long(), num_cells_per_atom
-    )
-    source_atom_image = data_batch_idxs[source_atom_index]
-    source_atom_pos = atom_pos[source_atom_index]
+    if any(pbc):
+        # Calculate required number of unit cells in each direction.
+        # Smallest distance between planes separated by a1 is
+        # 1 / ||(a2 x a3) / V||_2, since a2 x a3 is the area of the plane.
+        # Note that the unit cell volume V = a1 * (a2 x a3) and that
+        # (a2 x a3) / V is also the reciprocal primitive vector
+        # (crystallographer's definition).
 
-    # For each atom the index of the PBC cell
-    pbc_cell_index = torch.tensor([], device=device).long()
-    offset = 0
-    for i in range(batch_size):
-        cell_indices = (
-            torch.arange(offset, offset + cells_per_image[i], device=device)
-            .repeat(num_atoms_per_image[i])
-            .long()
+        cross_a2a3 = torch.cross(data.cell[:, 1], data.cell[:, 2], dim=-1)
+        cell_vol = torch.sum(data.cell[:, 0] * cross_a2a3, dim=-1, keepdim=True)
+
+        if pbc[0]:
+            inv_min_dist_a1 = torch.norm(cross_a2a3 / cell_vol, p=2, dim=-1)
+            rep_a1 = torch.ceil(radius * inv_min_dist_a1)
+        else:
+            rep_a1 = data.cell.new_zeros(batch_size)
+
+        if pbc[1]:
+            cross_a3a1 = torch.cross(data.cell[:, 2], data.cell[:, 0], dim=-1)
+            inv_min_dist_a2 = torch.norm(cross_a3a1 / cell_vol, p=2, dim=-1)
+            rep_a2 = torch.ceil(radius * inv_min_dist_a2)
+        else:
+            rep_a2 = data.cell.new_zeros(batch_size)
+
+        if pbc[2]:
+            cross_a1a2 = torch.cross(data.cell[:, 0], data.cell[:, 1], dim=-1)
+            inv_min_dist_a3 = torch.norm(cross_a1a2 / cell_vol, p=2, dim=-1)
+            rep_a3 = torch.ceil(radius * inv_min_dist_a3)
+        else:
+            rep_a3 = data.cell.new_zeros(batch_size)
+
+        rep = torch.cat(
+            [rep_a1.view(-1, 1), rep_a2.view(-1, 1), rep_a3.view(-1, 1)], dim=1
         )
-        pbc_cell_index = torch.cat([pbc_cell_index, cell_indices], dim=0)
-        offset = offset + cells_per_image[i]
+        cells_per_image = (
+            (rep[:, 0] * 2 + 1.0) * (rep[:, 1] * 2 + 1.0) * (rep[:, 2] * 2 + 1.0)
+        ).long()
 
-    # Remember the source cell for later use
-    source_cell = unit_cell[pbc_cell_index]
+        # Create a tensor of unit cells for each image
+        unit_cell = torch.zeros(
+            torch.sum(cells_per_image), 3, device=device, dtype=data.cell.dtype
+        )
+        offset = 0
+        for i in range(batch_size):
+            cells_x = torch.arange(
+                -rep[i][0], rep[i][0] + 1, device=device, dtype=data.cell.dtype
+            )
+            cells_y = torch.arange(
+                -rep[i][1], rep[i][1] + 1, device=device, dtype=data.cell.dtype
+            )
+            cells_z = torch.arange(
+                -rep[i][2], rep[i][2] + 1, device=device, dtype=data.cell.dtype
+            )
+            unit_cell[offset : cells_per_image[i] + offset] = torch.cartesian_prod(
+                cells_x, cells_y, cells_z
+            )
+            offset = offset + cells_per_image[i]
 
-    # Compute their PBC cell offsets
-    source_pbc_cell_offsets = pbc_cell_offsets[pbc_cell_index]
-    # Add on the PBC cell offsets
-    source_atom_pos = source_atom_pos + source_pbc_cell_offsets
+        # Compute the x, y, z positional offsets for each cell in each image
+        cell_matrix = torch.transpose(data.cell, 1, 2)
+        cell_matrix = torch.repeat_interleave(cell_matrix, cells_per_image, dim=0)
+        pbc_cell_offsets = torch.bmm(cell_matrix, unit_cell.view(-1, 3, 1)).squeeze(-1)
+
+        # Compute the position of the source atoms for the edges. There are
+        # more source atoms than target atoms, since the source atoms are
+        # tiled by the PBC cells.
+        num_cells_per_atom = torch.repeat_interleave(
+            cells_per_image, num_atoms_per_image
+        )
+        source_atom_index = torch.repeat_interleave(
+            torch.arange(num_atoms, device=device).long(), num_cells_per_atom
+        )
+        source_atom_image = data_batch_idxs[source_atom_index]
+        source_atom_pos = atom_pos[source_atom_index]
+
+        # For each atom the index of the PBC cell
+        pbc_cell_index = torch.tensor([], device=device).long()
+        offset = 0
+        for i in range(batch_size):
+            cell_indices = (
+                torch.arange(offset, offset + cells_per_image[i], device=device)
+                .repeat(num_atoms_per_image[i])
+                .long()
+            )
+            pbc_cell_index = torch.cat([pbc_cell_index, cell_indices], dim=0)
+            offset = offset + cells_per_image[i]
+
+        # Remember the source cell for later use
+        source_cell = unit_cell[pbc_cell_index]
+
+        # Compute their PBC cell offsets
+        source_pbc_cell_offsets = pbc_cell_offsets[pbc_cell_index]
+        # Add on the PBC cell offsets
+        source_atom_pos = source_atom_pos + source_pbc_cell_offsets
+
+    else:
+        source_atom_index = torch.arange(num_atoms, device=device)
+        source_atom_image = data_batch_idxs
+        source_atom_pos = atom_pos
+        source_cell = data.cell.new_zeros(num_atoms, 3)
 
     # Given the positions of all the atoms has been computed, we
     # split them up using a cubic grid to make pairwise comparisons
@@ -510,15 +529,12 @@ def radius_graph_pbc_v2(
     # is grid_resolution.
 
     # Compute the grid index for each dimension for each atom
-    max_internal_cell = (
-        max(source_atom_pos.abs().max(), target_atom_pos.abs().max()) / grid_resolution
-    )
-    if max_internal_cell > 200:
+    max_position = source_atom_pos.abs().max()
+    if source_atom_pos is not target_atom_pos:
+        max_position = max(max_position, target_atom_pos.abs().max())
+    if max_position / grid_resolution > 200:
         box_size_warning(data.cell, data.pos, pbc)
-        grid_resolution = max(
-            grid_resolution,
-            max(source_atom_pos.abs().max(), target_atom_pos.abs().max()) / 200,
-        )
+        grid_resolution = max(grid_resolution, max_position / 200)
     source_atom_grid = torch.floor(source_atom_pos / grid_resolution).long()
     target_atom_grid = torch.floor(target_atom_pos / grid_resolution).long()
 
