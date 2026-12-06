@@ -7,10 +7,13 @@ LICENSE file in the root directory of this source tree.
 
 from __future__ import annotations
 
+import pytest
 import torch
 from ase import Atoms
 
 from fairchem.core.datasets.atomic_data import AtomicData, atomicdata_list_to_batch
+from fairchem.core.frozen_hip.packed import block_rmse
+from fairchem.core.frozen_hip.readout import enable_projected_readout
 from fairchem.core.models.base import HydraModel
 from fairchem.core.models.uma.escn_md import Hessian_Head, eSCNMDBackbone
 
@@ -38,9 +41,7 @@ def _rotation_matrix(dtype: torch.dtype = torch.float32) -> torch.Tensor:
     )
     identity = torch.eye(3, dtype=dtype)
     return (
-        identity
-        + torch.sin(angle) * cross
-        + (1.0 - torch.cos(angle)) * (cross @ cross)
+        identity + torch.sin(angle) * cross + (1.0 - torch.cos(angle)) * (cross @ cross)
     )
 
 
@@ -62,7 +63,7 @@ def _transform_hessian(
     return (transform @ hessian @ transform.T).reshape(-1)
 
 
-def _tiny_backbone() -> eSCNMDBackbone:
+def _tiny_backbone(*, use_quaternion_wigner: bool = True) -> eSCNMDBackbone:
     return eSCNMDBackbone(
         max_num_elements=100,
         sphere_channels=4,
@@ -75,6 +76,7 @@ def _tiny_backbone() -> eSCNMDBackbone:
         hidden_channels=4,
         use_dataset_embedding=False,
         always_use_pbc=False,
+        use_quaternion_wigner=use_quaternion_wigner,
     )
 
 
@@ -140,6 +142,99 @@ def test_hessian_head_forward_variable_natoms_batch():
         stop = batch.ptr_1d_hessian[sample_idx + 1]
         hessian = out["hessian"][start:stop].view(natoms * 3, natoms * 3)
         assert torch.allclose(hessian, hessian.T)
+
+
+@pytest.mark.parametrize(
+    ("positions", "message_cutoff", "wigner_mode", "expected_active"),
+    [
+        pytest.param([0.0, 7.0, 20.0, 24.0], 12.0, "quaternion", 8, id="mixed"),
+        pytest.param([0.0, 24.0, 50.0], 12.0, "quaternion", 0, id="all-far"),
+        pytest.param([0.0, 5.0, 8.0], 12.0, "quaternion", 6, id="all-near"),
+        pytest.param(
+            [0.0, 7.0, 20.0, 24.0], 25.0, "euler", 8, id="longer-message-cutoff"
+        ),
+        pytest.param([0.0, 7.0, 20.0, 24.0], 20.0, "quaternion", 8, id="equal-cutoffs"),
+        pytest.param([0.0, 7.0, 20.0, 24.0], None, "quaternion", 8, id="shared-graph"),
+        pytest.param([0.0, 7.0, 20.0, 24.0], 12.0, "fused", 8, id="fused-mixed"),
+        pytest.param([0.0, 24.0, 50.0], 12.0, "fused", 0, id="fused-all-far"),
+        pytest.param([0.0, 24.0, 50.0], 12.0, "fused-fp16", 0, id="fp16-all-far"),
+    ],
+)
+def test_sparse_readout_matches_dense_block_rmse_and_gradients(
+    monkeypatch, positions, message_cutoff, wigner_mode, expected_active
+):
+    device = "cuda" if wigner_mode.startswith("fused") else "cpu"
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("Fused Wigner requires CUDA")
+    torch.manual_seed(123)
+    backbone = _tiny_backbone(use_quaternion_wigner=wigner_mode != "euler").to(device)
+    head = Hessian_Head(
+        backbone,
+        cutoff_hessian=20.0,
+        message_cutoff_hessian=message_cutoff,
+        structural_asr=True,
+    ).to(device)
+    enable_projected_readout(head)
+    if device == "cuda":
+        from fairchem.core.frozen_hip.wigner import enable_fused_wigner
+
+        enable_fused_wigner(head)
+    if wigner_mode == "fused-fp16":
+        from fairchem.core.frozen_hip.precision import configure_head_precision
+
+        monkeypatch.setattr(
+            torch.backends.cuda.matmul, "allow_fp16_reduced_precision_reduction", False
+        )
+        configure_head_precision(head, "fp16-edge")
+
+    n = len(positions)
+    batch = atomicdata_list_to_batch(
+        [_sample("H" * n, [[x, 0.0, 0.0] for x in positions])]
+    ).to(device)
+    batch.hip_sizes = [n]
+    batch.hip_pair_targets = torch.randn(9 * n * (n - 1) // 2, device=device)
+    batch.hip_diagonal_targets = torch.randn(6 * n, device=device)
+    emb = {"node_embedding": torch.randn(n, 9, backbone.sphere_channels, device=device)}
+    with torch.no_grad():
+        head.edge_projection.bias.fill_(0.35)
+
+    def run(sparse):
+        monkeypatch.setenv("HIP_UMA_SPARSE_READOUT", sparse)
+        backbone.zero_grad(set_to_none=True)
+        head.zero_grad(set_to_none=True)
+        torch.manual_seed(321)
+        out = head(batch, emb)
+        # A subsequent draw checks both the readout and message rolls.
+        next_roll = torch.rand(8, device=device)
+        loss = block_rmse(out["edge_blocks"], out["node_blocks"], batch)
+        loss.backward()
+        grads = {
+            f"{prefix}.{name}": p.grad.clone() if p.grad is not None else None
+            for prefix, module in (("backbone", backbone), ("head", head))
+            for name, p in module.named_parameters()
+        }
+        return out, loss, grads, next_roll
+
+    readout_sizes = []
+    with (
+        head.distance_expansion_hessian.register_forward_pre_hook(
+            lambda _, args: readout_sizes.append(args[0].numel())
+        ),
+        head.node_projection.register_forward_pre_hook(
+            lambda *_: pytest.fail("Structural ASR should skip the node projection")
+        ),
+    ):
+        dense, dense_loss, dense_grads, dense_roll = run("0")
+        sparse, sparse_loss, sparse_grads, sparse_roll = run("1")
+
+    assert readout_sizes == [n * (n - 1), expected_active]
+    assert dense["edge_blocks"].shape == (n * (n - 1), 3, 3)
+    torch.testing.assert_close(sparse_roll, dense_roll, rtol=0, atol=0)
+    torch.testing.assert_close(sparse, dense, rtol=2e-5, atol=2e-7)
+    torch.testing.assert_close(sparse_loss, dense_loss, rtol=2e-5, atol=2e-7)
+    torch.testing.assert_close(sparse_grads, dense_grads, rtol=2e-5, atol=2e-7)
+    assert sparse_grads["head.edge_projection.bias"].abs().item() > 0
+    assert sparse_grads["head.node_projection.weight"] is None
 
 
 def test_hydra_model_hessian_head_forward():

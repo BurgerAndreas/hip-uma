@@ -31,7 +31,8 @@ def _forward(self, inputs):
 
         operation = linear
     output = operation(inputs.flatten(1), weight)
-    return output.reshape(inputs.shape[0], 2, -1, self.m_output_channels).unbind(1)
+    num_l = self.out_channels_half // self.m_output_channels
+    return output.reshape(inputs.shape[0], 2, num_l, self.m_output_channels).unbind(1)
 
 
 def enable_block_so2(head, enabled=True):

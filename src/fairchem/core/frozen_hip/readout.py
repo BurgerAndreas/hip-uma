@@ -12,6 +12,8 @@ from __future__ import annotations
 import torch
 from torch.nn import functional as F
 
+from fairchem.core.models.uma.hessian_pred_utils import irreps_to_cartesian_matrix
+
 
 def project_convolution(convolution, projection, messages):
     """
@@ -50,7 +52,9 @@ def project_convolution(convolution, projection, messages):
     return torch.cat(outputs, dim=1)
 
 
-def edge_irreps(head, node_embedding, x_edge, edge_index, wigner, wigner_inv):
+def edge_irreps(
+    head, node_embedding, x_edge, edge_index, wigner, wigner_inv, *, subset_graph=False
+):
     """
     Commute the degree-wise projection with rotation and keep its bias outside.
     """
@@ -59,7 +63,12 @@ def edge_irreps(head, node_embedding, x_edge, edge_index, wigner, wigner_inv):
         from fairchem.core.frozen_hip.radial import radial_convolution
 
         messages, gates = radial_convolution(
-            readout.so2_conv_1, node_embedding, edge_index, wigner, x_edge
+            readout.so2_conv_1,
+            node_embedding,
+            edge_index,
+            wigner,
+            x_edge,
+            subset_graph=subset_graph,
         )
     else:
         messages = readout.backend.node_to_edge_wigner_permute(
@@ -70,6 +79,15 @@ def edge_irreps(head, node_embedding, x_edge, edge_index, wigner, wigner_inv):
     messages = project_convolution(readout.so2_conv_2, head.edge_projection, messages)
     irreps = readout.backend.edge_wigner_inv_permute(messages, wigner_inv).squeeze(-1)
     return torch.cat((irreps[:, :1] + head.edge_projection.bias, irreps[:, 1:]), dim=1)
+
+
+def restore_bias_blocks(active_blocks, bias, basis, num_edges, readout_ids):
+    """Restore inactive Cartesian blocks from the scalar projection bias."""
+    bias_irreps = F.pad(bias.to(basis.dtype), (0, basis.shape[-1] - 1))
+    bias_block = irreps_to_cartesian_matrix(bias_irreps, basis)
+    return bias_block.expand(num_edges, -1, -1).index_copy(
+        0, readout_ids, active_blocks
+    )
 
 
 def enable_projected_readout(head, enabled=True):

@@ -32,15 +32,17 @@ class ChargeSpinConditioning(nn.Module):
         nn.init.zeros_(self.network[-1].weight)
         nn.init.zeros_(self.network[-1].bias)
 
-    def forward(self, features, charge, spin, batch):
+    def forward(self, features, charge, spin, batch, natoms=None):
         with torch.autocast(features.device.type, enabled=False):
+            charge = charge.float()
+            spin = spin.float()
             if self.mode == "intensive_bounded":
-                natoms = torch.bincount(batch, minlength=charge.shape[0]).clamp(min=1).float()
-                inputs = torch.stack(
-                    (charge.float() / natoms, (spin.float() - 1.0) / natoms), dim=-1
-                )
+                if natoms is None:
+                    natoms = torch.bincount(batch, minlength=charge.shape[0])
+                natoms = natoms.to(device=batch.device, dtype=charge.dtype).clamp_min(1)
+                inputs = torch.stack((charge / natoms, (spin - 1.0) / natoms), dim=-1)
             else:
-                inputs = torch.stack((charge.float(), spin.float() - 1), dim=-1) / 10
+                inputs = torch.stack((charge, spin - 1), dim=-1) / 10
             gains, offsets = self.network(inputs).chunk(2, dim=-1)
             if self.mode == "intensive_bounded":
                 gains = self.gain_scale * torch.tanh(gains)

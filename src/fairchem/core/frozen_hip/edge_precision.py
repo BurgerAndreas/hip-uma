@@ -106,6 +106,8 @@ class HalfLinear(torch.autograd.Function):
 
 
 def half_linear(x, w, b=None, *, out32=False, fused=False):
+    if x.numel() == 0 and out32:
+        return torch.nn.functional.linear(x.float(), w, b).float()
     return HalfLinear.apply(x, w, b, out32, fused)
 
 
@@ -120,14 +122,15 @@ def linear_forward(self, x):
 
 
 def so2_forward(self, x):
-    if getattr(self, "hip_fused_range_pack", False):
+    if getattr(self, "hip_fused_range_pack", False) and x.shape[0]:
         return ComplexHalfLinear.apply(x, self.fc.weight, self.m_output_channels)
     real, imag = self.fc.weight.split(self.out_channels_half, 0)
     weight = torch.cat((torch.cat((real, -imag), 1), torch.cat((imag, real), 1)), 0)
     out = half_linear(
         x.flatten(1), weight, out32=getattr(self, "hip_fp32_output", False)
     )
-    return out.reshape(x.shape[0], 2, -1, self.m_output_channels).unbind(1)
+    num_l = self.out_channels_half // self.m_output_channels
+    return out.reshape(x.shape[0], 2, num_l, self.m_output_channels).unbind(1)
 
 
 class SplitHalfLinear(torch.autograd.Function):
@@ -398,10 +401,10 @@ def enable_split_radial(head, enabled=True):
     head.split_radial = enabled
 
 
-def radial_convolution(conv, x, edges, w, edge_features):
+def radial_convolution(conv, x, edges, w, edge_features, *, subset_graph=False):
     r = conv.rad_func(edge_features)
     tuned = getattr(conv, "hip_tuned_edge_kernels", False)
-    subset = getattr(conv, "hip_subset_graph", False)
+    subset = subset_graph or getattr(conv, "hip_subset_graph", False)
     if getattr(conv, "hip_split_radial", False):
         parts = SplitMixedRadial.apply(x, edges, w, r, tuned, subset)
     else:
@@ -410,7 +413,7 @@ def radial_convolution(conv, x, edges, w, edge_features):
     e = parts[0].shape[0]
     c = conv.m_output_channels
     extra = conv.extra_m0_output_channels
-    if getattr(conv.fc_m0, "hip_fused_range_pack", False):
+    if getattr(conv.fc_m0, "hip_fused_range_pack", False) and e:
         gates, scalar = SplitHalfLinear.apply(
             parts[0].flatten(1), conv.fc_m0.weight, conv.fc_m0.bias, extra
         )
