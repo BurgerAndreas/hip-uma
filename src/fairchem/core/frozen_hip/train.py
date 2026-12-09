@@ -173,7 +173,10 @@ def parse_args():
     p.add_argument("--fused-backbone", action="store_true")
     p.add_argument("--block-so2", action="store_true")
     p.add_argument("--projected-readout", action="store_true")
-    p.add_argument("--backbone-precision", choices=("fp32", "fp16"), default="fp32")
+    p.add_argument("--backbone-precision", choices=("fp32", "fp16", "bf16"), default="fp32")
+    p.add_argument("--train-base", action="store_true")
+    p.add_argument("--base-lr", type=float, default=None)
+    p.add_argument("--init-weights", type=Path, default=None)
     p.add_argument("--backbone-graph-version", type=int, choices=(1, 2, 4), default=2)
     p.add_argument("--tf32", action="store_true")
     p.add_argument(
@@ -450,14 +453,15 @@ def main():
         head_readout_radial=args.head_readout_radial,
         head_readout_envelope_scale=args.head_readout_envelope_scale,
         head_structural_asr=args.head_structural_asr,
+        train_base=args.train_base,
     )
     frozen_hash = parameter_hash(model.backbone)
     for manifest in (cohort, final_cohort):
         if manifest.get("backbone_sha256") not in (None, frozen_hash):
             raise ValueError("Evaluation manifest uses another frozen backbone")
-    if args.fused_backbone:
+    if args.fused_backbone and not args.train_base:
         enable_fused_rotations(model.backbone)
-    if args.grouped_mole:
+    if args.grouped_mole and not args.train_base:
         from fairchem.core.frozen_hip.grouped_mole import enable_grouped_mole
 
         enable_grouped_mole(model.backbone)
@@ -558,9 +562,29 @@ def main():
                 max_edges=args.compile_edge_limit,
                 mode=args.compile_mode,
             )
-    optimizer = torch.optim.AdamW(
-        head.parameters(), lr=args.lr, weight_decay=args.weight_decay, fused=True
-    )
+    if args.train_base:
+        base_lr = args.base_lr if args.base_lr is not None else args.lr * 0.1
+        head_params = list(head.parameters())
+        base_params = list(model.backbone.parameters())
+        trainable_params = head_params + base_params
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": head_params, "lr": args.lr, "lr_scale": 1.0},
+                {
+                    "params": base_params,
+                    "lr": base_lr,
+                    "lr_scale": base_lr / args.lr if args.lr > 0 else 0.0,
+                },
+            ],
+            lr=args.lr,
+            weight_decay=args.weight_decay,
+            fused=True,
+        )
+    else:
+        trainable_params = list(head.parameters())
+        optimizer = torch.optim.AdamW(
+            trainable_params, lr=args.lr, weight_decay=args.weight_decay, fused=True
+        )
     scaler = torch.amp.GradScaler(
         "cuda",
         init_scale=args.loss_scale,
@@ -583,8 +607,9 @@ def main():
             if args.eval_only
             else torch.load(resume, map_location=device, weights_only=False)
         )
-        if state["backbone_sha256"] != frozen_hash:
-            raise ValueError("Checkpoint backbone differs from the frozen UMA model")
+        if not args.train_base and not state.get("train_base", False):
+            if state["backbone_sha256"] != frozen_hash:
+                raise ValueError("Checkpoint backbone differs from the frozen UMA model")
         if not args.eval_only and state.get("validation_sample_ids_sha256") not in (
             None,
             cohort["sample_ids_sha256"],
@@ -646,6 +671,8 @@ def main():
                 "Checkpoint loss differs; use a separate output for a new loss"
             )
         head.load_state_dict(state["head"])
+        if "backbone_state" in state:
+            model.backbone.load_state_dict(state["backbone_state"])
         initial_head_hash = state.get("initial_head_sha256")
         if (
             not args.eval_only
@@ -687,6 +714,23 @@ def main():
             ):
                 raise ValueError("Checkpoint weight decay differs from this experiment")
         step = state["step"]
+    elif args.init_weights is not None:
+        init_state = torch.load(args.init_weights, map_location=device, weights_only=False)
+        head.load_state_dict(init_state["head"])
+        if "backbone_state" in init_state:
+            model.backbone.load_state_dict(init_state["backbone_state"])
+        if rank == 0:
+            print(
+                json.dumps(
+                    dict(
+                        event="init_weights",
+                        path=str(args.init_weights),
+                        source_step=init_state.get("step"),
+                        has_backbone_state="backbone_state" in init_state,
+                    )
+                ),
+                flush=True,
+            )
     if world > 1:
         # Synchronize the small trainable head, never the frozen backbone.
         model.head = DistributedDataParallel(
@@ -925,9 +969,14 @@ def main():
         train_iter = device_iterator(train_iter)
 
     def predict(data):
-        # Frozen inference can use FP16; the head receives FP32 features.
-        with phase("frozen_backbone"), torch.no_grad():
-            if hasattr(data, "hip_features"):
+        # Frozen inference can use FP16; trainable backbone keeps autograd enabled.
+        backbone_grad_ctx = (
+            nullcontext()
+            if (args.train_base and model.training)
+            else torch.no_grad()
+        )
+        with phase("frozen_backbone"), backbone_grad_ctx:
+            if hasattr(data, "hip_features") and not (args.train_base and model.training):
                 features = data.hip_features.float()
                 scale = getattr(data, "hip_feature_scale", 1.0)
                 if not isinstance(scale, (float, int)) or scale != 1.0:
@@ -938,7 +987,7 @@ def main():
                 }
             else:
                 emb = model.features(data, args.backbone_precision)
-                if cache_writer and model.training:
+                if cache_writer and model.training and not args.train_base:
                     with phase("feature_cache_store"):
                         cache_writer.store(data, emb["node_embedding"])
         from torch.utils.checkpoint import checkpoint
@@ -1003,6 +1052,8 @@ def main():
             args.replay_gradients, map_location=device, weights_only=False
         )
         head.load_state_dict(state["head"])
+        if "backbone_state" in state:
+            model.backbone.load_state_dict(state["backbone_state"])
         reports = []
         for scale in (1024.0, 256.0, 64.0, 16.0, 1.0):
             optimizer.zero_grad(set_to_none=True)
@@ -1062,9 +1113,10 @@ def main():
             dist.all_gather_object(rng_states, capture_rng(device))
         if rank != 0:
             return
-        current_hash = parameter_hash(model.backbone)
-        assert current_hash == frozen_hash
-        assert all(p.grad is None for p in model.backbone.parameters())
+        if not args.train_base:
+            current_hash = parameter_hash(model.backbone)
+            assert current_hash == frozen_hash
+            assert all(p.grad is None for p in model.backbone.parameters())
         checkpoint = {
             "step": step,
             "training_sequences": sequence_states,
@@ -1075,9 +1127,10 @@ def main():
             "initial_head_sha256": initial_head_hash,
             "code_revision": args.code_revision,
             "head": head.state_dict(),
+            "train_base": args.train_base,
             "optimizer": optimizer.state_dict(),
             "backbone": "uma-s-1p2",
-            "backbone_sha256": frozen_hash,
+            "backbone_sha256": parameter_hash(model.backbone) if args.train_base else frozen_hash,
             "head_layers": args.layers,
             "head_width_multiplier": args.head_width_multiplier,
             "final_validation_sample_ids_sha256": final_cohort["sample_ids_sha256"],
@@ -1155,12 +1208,18 @@ def main():
             "validate_every": args.validate_every,
             "checkpoint_every": args.checkpoint_every,
         }
+        if args.train_base:
+            checkpoint["backbone_state"] = model.backbone.state_dict()
         temporary = args.output / "checkpoint.tmp"
         torch.save(checkpoint, temporary)
         temporary.replace(args.output / "latest.pt")
         print(
             json.dumps(
-                {"event": "checkpoint", "step": step, "frozen_backbone_verified": True}
+                {
+                    "event": "checkpoint",
+                    "step": step,
+                    "frozen_backbone_verified": not args.train_base,
+                }
             ),
             flush=True,
         )
@@ -1503,20 +1562,20 @@ def main():
             progress = max(0.0, (step - 500) / max(1, args.steps - 500))
             lr = args.lr * warmup * (0.1 + 0.9 * (1 + math.cos(math.pi * progress)) / 2)
             for group in optimizer.param_groups:
-                group["lr"] = lr
+                group["lr"] = lr * group.get("lr_scale", 1.0)
             if not args.dynamic_loss_scale and args.loss_scale != 1.0:
                 torch._foreach_div_(
-                    [p.grad for p in head.parameters() if p.grad is not None],
+                    [p.grad for p in trainable_params if p.grad is not None],
                     args.loss_scale,
                 )
             with phase("grad_clip"):
                 if args.dynamic_loss_scale:
                     optimizer_in_progress = True
-                    norm, finite = scaled_update(optimizer, scaler, head.parameters())
+                    norm, finite = scaled_update(optimizer, scaler, trainable_params)
                     optimizer_in_progress = finite
                 else:
                     norm = torch.nn.utils.clip_grad_norm_(
-                        head.parameters(),
+                        trainable_params,
                         max_norm=10.0,
                         error_if_nonfinite=not (
                             args.diagnose_gradients or args.async_grad_check
@@ -1714,7 +1773,15 @@ def main():
     if not args.benchmark and (step >= args.steps or args.eval_only):
         if world > 1:
             dist.barrier()
-        state = load_last_head(head, args.output / "latest.pt", frozen_hash, device)
+        if args.train_base:
+            state = torch.load(
+                args.output / "latest.pt", map_location=device, weights_only=False
+            )
+            head.load_state_dict(state["head"])
+            if "backbone_state" in state:
+                model.backbone.load_state_dict(state["backbone_state"])
+        else:
+            state = load_last_head(head, args.output / "latest.pt", frozen_hash, device)
         step = state["step"]
         torch.backends.cuda.matmul.allow_tf32 = state.get("tf32", False)
         args.data_seed = state.get("data_seed", 7)
@@ -1779,12 +1846,14 @@ def main():
         enable_tuned_edge_kernels(head, enabled=state.get("tuned_edge_kernels", False))
         evaluate(final=True)
     if rank == 0:
-        assert parameter_hash(model.backbone) == frozen_hash
+        if not args.train_base:
+            assert parameter_hash(model.backbone) == frozen_hash
         summary = {
             "step": step,
             "samples_rank0": total_samples,
             "seconds": time.monotonic() - started,
-            "frozen_backbone_verified": True,
+            "frozen_backbone_verified": not args.train_base,
+            "train_base": args.train_base,
             "world_size": world,
         }
         (args.output / "session.json").write_text(json.dumps(summary, indent=2) + "\n")
