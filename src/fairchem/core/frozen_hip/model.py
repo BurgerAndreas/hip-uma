@@ -9,6 +9,7 @@ Keep the pretrained UMA backbone frozen and train only its additional HIP head.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import os
 
@@ -52,8 +53,10 @@ class FrozenHIP(nn.Module):
         head_readout_radial="gaussian",
         head_readout_envelope_scale=6.0,
         head_structural_asr=False,
+        train_base=False,
     ):
         super().__init__()
+        self._train_base = bool(train_base)
         settings = InferenceSettings(
             activation_checkpointing=False, execution_mode=execution_mode, tf32=False
         )
@@ -66,7 +69,11 @@ class FrozenHIP(nn.Module):
                 device="cuda" if str(device).startswith("cuda") else "cpu")
         )
         original = getattr(predictor.model, "module", predictor.model)
-        self.backbone = original.backbone.to(device).eval().requires_grad_(False)
+        self.backbone = original.backbone.to(device)
+        if self._train_base:
+            self.backbone.requires_grad_(True)
+        else:
+            self.backbone.eval().requires_grad_(False)
         self.backbone_fp16_reduced_precision_reduction = (
             torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
         )
@@ -108,25 +115,36 @@ class FrozenHIP(nn.Module):
 
     def train(self, mode=True):
         super().train(mode)
-        self.backbone.eval()
+        if self._train_base:
+            self.backbone.train(mode)
+        else:
+            self.backbone.eval()
         return self
 
     def features(self, data, precision="fp32"):
         """
-        Keep weights frozen while optionally accelerating dense inference math.
+        Compute UMA backbone features, frozen by default or trainable when train_base=True.
         """
-        if precision not in ("fp32", "fp16"):
-            raise ValueError("Frozen backbone precision must be fp32 or fp16")
+        if precision not in ("fp32", "fp16", "bf16"):
+            raise ValueError("Backbone precision must be fp32, fp16, or bf16")
         previous = torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
+        autocast_dtype = torch.bfloat16 if precision == "bf16" else torch.float16
+        grad_ctx = (
+            nullcontext()
+            if (self._train_base and torch.is_grad_enabled())
+            else torch.no_grad()
+        )
         try:
             # A head precision setting must not change frozen feature inference.
             torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = (
                 self.backbone_fp16_reduced_precision_reduction
             )
             with (
-                torch.no_grad(),
+                grad_ctx,
                 torch.autocast(
-                    "cuda", dtype=torch.float16, enabled=precision == "fp16"
+                    "cuda",
+                    dtype=autocast_dtype,
+                    enabled=precision in ("fp16", "bf16"),
                 ),
             ):
                 emb = self.backbone(data)

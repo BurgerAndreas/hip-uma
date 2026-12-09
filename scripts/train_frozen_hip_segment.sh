@@ -132,7 +132,7 @@ args=(
     --max-batch "${GLOBAL_BATCH_CAP:-64}" --max-atoms "${GLOBAL_ATOM_TARGET:-2560}"
     --microbatch-pairs "${MICROBATCH_PAIRS:-524288}"
     --workers "${LOADER_WORKERS:-2}" --prefetch-factor "${PREFETCH_FACTOR:-8}" --window-shards 8
-    --tf32 --backbone-precision fp16 --head-precision "$HEAD_PRECISION"
+    --tf32 --backbone-precision "${BACKBONE_PRECISION:-fp16}" --head-precision "$HEAD_PRECISION"
     --backbone-graph-version 4 --grouped-mole --fused-backbone
     --fused-rotations --block-so2 --projected-readout
     --checkpoint-every "${CHECKPOINT_EVERY:-5000}" --validate-every "${VALIDATE_EVERY:-400000}" --log-every 100
@@ -194,6 +194,9 @@ if [[ "${FUSED_RANGE_PACK:-0}" == 1 ]]; then args+=(--fused-range-pack); fi
 if [[ -n "${COMPILER_CACHE_ROOT:-}" ]]; then args+=(--compiler-cache "$COMPILER_CACHE_ROOT"); fi
 if [[ -n "${COMPILE_MODE:-}" ]]; then args+=(--compile-mode "$COMPILE_MODE"); fi
 if [[ -n "${CODE_REVISION:-}" ]]; then args+=(--code-revision "$CODE_REVISION"); fi
+if [[ "${TRAIN_BASE:-0}" == 1 ]]; then args+=(--train-base); fi
+if [[ -n "${BASE_LR:-}" ]]; then args+=(--base-lr "$BASE_LR"); fi
+if [[ -n "${INIT_WEIGHTS:-}" ]]; then args+=(--init-weights "$INIT_WEIGHTS"); fi
 
 stop_continuation=0
 forward_signal() {
@@ -250,11 +253,12 @@ if (( stop_continuation )); then
 fi
 
 # The trainer writes this record only after it saves its last checkpoint.
-step=$("$PYTHON_BIN" - "$RUN_ROOT/session.json" <<'PY'
+step=$("$PYTHON_BIN" - "$RUN_ROOT/session.json" "${TRAIN_BASE:-0}" <<'PY'
 import json, sys
 from pathlib import Path
 session = json.loads(Path(sys.argv[1]).read_text())
-assert session["frozen_backbone_verified"]
+if sys.argv[2] != "1":
+    assert session["frozen_backbone_verified"]
 print(int(session["step"]))
 PY
 )
