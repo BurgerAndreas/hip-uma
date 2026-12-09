@@ -802,6 +802,7 @@ def main():
             prefetch_window=args.packed_window_prefetch,
             window_files=args.window_shards,
             window_memory_bytes=int(args.packed_window_memory_gb * 1024**3),
+            ignore_packed_features=args.train_base,
         )
         sequence = PackedSequence(stream, seed=args.data_seed)
         saved = state.get("training_sequences") if state is not None else None

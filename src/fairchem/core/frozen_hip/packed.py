@@ -504,8 +504,10 @@ class PackedHessianStream(IterableDataset):
         fast_packing=False,
         window_memory_bytes=0,
         prefetch_window=False,
+        ignore_packed_features=False,
     ):
         super().__init__()
+        self.ignore_packed_features = bool(ignore_packed_features)
         self.root, self.markers = Path(root), markers
         self.backbone_sha256 = backbone_sha256
         self.backbone_precision, self.tf32 = backbone_precision, tf32
@@ -549,6 +551,8 @@ class PackedHessianStream(IterableDataset):
             already_staged = False
         window, staged_bytes = [], 0
         for path, (values, header) in zip(paths, opened, strict=True):
+            if self.ignore_packed_features:
+                values.pop("features", None)
             if "features" in values:
                 if header["backbone_sha256"] != self.backbone_sha256:
                     raise ValueError("Packed features belong to a different backbone")
