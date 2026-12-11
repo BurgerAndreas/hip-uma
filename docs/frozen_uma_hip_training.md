@@ -1410,3 +1410,28 @@ advance; actual shared-memory use counts against the job's memory limit. The
 trainer and workers share the mount. The trainer keeps its PID, so checkpoint
 signals and successor handling retain their existing behavior. Batch plans,
 sample identities, RNG state, and checkpoint cursors do not depend on isolation.
+
+## Unfrozen Backbone Fine-Tuning (`--train-base`)
+
+The trainer supports opt-in end-to-end Hessian-only fine-tuning of the
+pretrained UMA-s-1.2 backbone alongside the HIP head while leaving the default
+frozen path unchanged:
+
+- `--train-base` (`TRAIN_BASE=1`): unfreezes `model.backbone`, skips inference-only
+  `grouped_mole` / `fused_backbone` wrappers, bypasses precomputed packed frozen
+  features in `PackedHessianStream`, and saves/loads `"backbone_state"` in
+  `latest.pt`.
+- `--base-lr` (`BASE_LR`, default `0.1 * lr`): differential learning rate for
+  backbone parameters (e.g., `--lr 5e-5 --base-lr 5e-6`).
+- `--backbone-precision bf16` (`BACKBONE_PRECISION=bf16`): recommended for
+  trainable backbone stability and VRAM (~26 GB peak at `GLOBAL_ATOM_TARGET=1024`,
+  `MICROBATCH_PAIRS=131072`, `--compile-head` on A100-40GB).
+- `--init-weights` (`INIT_WEIGHTS`): warm-starts `head` (and `backbone_state` if
+  present) from a converged frozen checkpoint with fresh optimizer/step state.
+- `--extend-steps` (`EXTEND_STEPS=1`): resumes an existing checkpoint with a
+  larger `--steps` target.
+
+Unfrozen `H-only` checkpoints are intended for dedicated Hessian prediction
+(paired with an unmodified base UMA forward pass when energies and forces are
+also needed). Checkpoints containing `"backbone_state"` must load both
+`ck["head"]` and `ck["backbone_state"]` at inference time.
