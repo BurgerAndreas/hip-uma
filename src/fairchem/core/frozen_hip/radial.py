@@ -33,16 +33,23 @@ def _radial_row(m):
 
 
 @triton.jit
-def _dot(X, W, atom, edge, channel, mask, C: tl.constexpr, ROW):
-    start = tl.where(ROW == 0, 0, tl.where(ROW < 4, 1, 4))
-    width = tl.where(ROW == 0, 1, tl.where(ROW < 4, 3, 5))
-    value = tl.full(channel.shape, 0, tl.float32)
-    for j in tl.static_range(5):
-        if j < width:
-            w = tl.load(W + edge * 81 + ROW * 9 + start + j)
-            x = tl.load(X + (atom * 9 + start + j) * C + channel, mask, 0)
-            value += w * x
-    return value
+def _load_degree(
+    X, atom, channel, mask, C: tl.constexpr, START: tl.constexpr, WIDTH: tl.constexpr
+):
+    values = ()
+    for j in tl.static_range(WIDTH):
+        x = tl.load(X + (atom * 9 + START + j) * C + channel, mask, 0)
+        values += (x,)
+    return values
+
+
+@triton.jit
+def _dot(values, W, edge, START: tl.constexpr, WIDTH: tl.constexpr, ROW):
+    result = tl.full(values[0].shape, 0, tl.float32)
+    for j in tl.static_range(WIDTH):
+        w = tl.load(W + edge * 81 + ROW * 9 + START + j)
+        result += w * values[j]
+    return result
 
 
 @triton.jit
@@ -68,17 +75,21 @@ def _forward(
         target = tl.load(EDGES + E + e)
         atom = tl.where(c < C, source, target)
         channel = c % C
-        for l in tl.static_range(9):
-            m = (0, 5, 1, 3, 8, 6, 2, 4, 7)[l]
-            value = _dot(X, W, atom, e, channel, mask, C, l)
-            radial = tl.load(R + (e * 6 + _radial_row(m)) * (2 * C) + c, mask, 0)
-            if SPLIT and m >= 7:
-                tl.store(OUT2 + (e * 2 + m - 7) * (2 * C) + c, value * radial, mask)
-            elif SPLIT and m >= 3:
-                tl.store(OUT1 + (e * 4 + m - 3) * (2 * C) + c, value * radial, mask)
-            else:
-                width = 3 if SPLIT else 9
-                tl.store(OUT + (e * width + m) * (2 * C) + c, value * radial, mask)
+        for degree in tl.static_range(3):
+            values = _load_degree(
+                X, atom, channel, mask, C, (0, 1, 4)[degree], (1, 3, 5)[degree]
+            )
+            for row in tl.static_range((0, 1, 4)[degree], (1, 4, 9)[degree]):
+                m = (0, 5, 1, 3, 8, 6, 2, 4, 7)[row]
+                value = _dot(values, W, e, (0, 1, 4)[degree], (1, 3, 5)[degree], row)
+                radial = tl.load(R + (e * 6 + _radial_row(m)) * (2 * C) + c, mask, 0)
+                if SPLIT and m >= 7:
+                    tl.store(OUT2 + (e * 2 + m - 7) * (2 * C) + c, value * radial, mask)
+                elif SPLIT and m >= 3:
+                    tl.store(OUT1 + (e * 4 + m - 3) * (2 * C) + c, value * radial, mask)
+                else:
+                    width = 3 if SPLIT else 9
+                    tl.store(OUT + (e * width + m) * (2 * C) + c, value * radial, mask)
         e += GRID
 
 
@@ -157,21 +168,28 @@ def _backward_radial(
         target = tl.load(EDGES + E + e)
         atom = tl.where(c < C, source, target)
         channel = c % C
-        for r in tl.static_range(6):
-            # Two Cartesian components share a radial weight for nonzero m.
-            l = (0, 2, 6, 3, 7, 8)[r]
-            m = _m_order(l)
-            value = _dot(X, W, atom, e, channel, mask, C, l)
-            grad = _load_modal_gradient(G, G1, G2, e, m, c, mask, C, SPLIT, strides)
-            result = value * grad
-            if r >= 3:
-                other = (1, 5, 4)[r - 3]
-                value = _dot(X, W, atom, e, channel, mask, C, other)
-                grad = _load_modal_gradient(
-                    G, G1, G2, e, _m_order(other), c, mask, C, SPLIT, strides
-                )
-                result += value * grad
-            tl.store(DR + (e * 6 + r) * (2 * C) + c, result, mask)
+        for degree in tl.static_range(3):
+            values = _load_degree(
+                X, atom, channel, mask, C, (0, 1, 4)[degree], (1, 3, 5)[degree]
+            )
+            # Keep the original order for the two terms sharing a radial weight.
+            for mode in tl.static_range(degree + 1):
+                row = ((0,), (2, 3), (6, 7, 8))[degree][mode]
+                r = ((0,), (1, 3), (2, 4, 5))[degree][mode]
+                value = _dot(values, W, e, (0, 1, 4)[degree], (1, 3, 5)[degree], row)
+                m = _m_order(row)
+                grad = _load_modal_gradient(G, G1, G2, e, m, c, mask, C, SPLIT, strides)
+                result = value * grad
+                if mode > 0:
+                    other = ((0,), (0, 1), (0, 5, 4))[degree][mode]
+                    value = _dot(
+                        values, W, e, (0, 1, 4)[degree], (1, 3, 5)[degree], other
+                    )
+                    grad = _load_modal_gradient(
+                        G, G1, G2, e, _m_order(other), c, mask, C, SPLIT, strides
+                    )
+                    result += value * grad
+                tl.store(DR + (e * 6 + r) * (2 * C) + c, result, mask)
         e += GRID
 
 
@@ -218,25 +236,25 @@ def _backward_node(
         target = tl.load(EDGES + E + e)
         atom = tl.where(c < C, source, target)
         channel = c % C
-        for l in tl.static_range(9):
-            start = tl.where(l == 0, 0, tl.where(l < 4, 1, 4))
-            width = tl.where(l == 0, 1, tl.where(l < 4, 3, 5))
-            result = tl.full((BC,), 0, tl.float32)
-            for j in tl.static_range(5):
-                if j < width:
-                    row = start + j
-                    m = _m_order(row)
-                    w = tl.load(W + e * 81 + row * 9 + l)
-                    radial = tl.load(
-                        R + (e * 6 + _radial_row(m)) * (2 * C) + c, mask, 0
-                    ).to(tl.float32)
-                    grad = _load_modal_gradient(
-                        G, G1, G2, e, m, c, mask, C, SPLIT, strides
-                    ).to(tl.float32)
-                    result += w * (radial * grad)
-            tl.atomic_add(
-                DX + (atom * 9 + l) * C + channel, result, mask, sem="relaxed"
-            )
+        for degree in tl.static_range(3):
+            weighted = ()
+            for row in tl.static_range((0, 1, 4)[degree], (1, 4, 9)[degree]):
+                m = _m_order(row)
+                radial = tl.load(
+                    R + (e * 6 + _radial_row(m)) * (2 * C) + c, mask, 0
+                ).to(tl.float32)
+                grad = _load_modal_gradient(
+                    G, G1, G2, e, m, c, mask, C, SPLIT, strides
+                ).to(tl.float32)
+                weighted += (radial * grad,)
+            for column in tl.static_range((0, 1, 4)[degree], (1, 4, 9)[degree]):
+                result = tl.full((BC,), 0, tl.float32)
+                for j in tl.static_range((1, 3, 5)[degree]):
+                    w = tl.load(W + e * 81 + ((0, 1, 4)[degree] + j) * 9 + column)
+                    result += w * weighted[j]
+                tl.atomic_add(
+                    DX + (atom * 9 + column) * C + channel, result, mask, sem="relaxed"
+                )
         e += GRID
 
 

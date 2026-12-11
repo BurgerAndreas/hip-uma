@@ -16,6 +16,14 @@ import triton
 import triton.language as tl
 from torch.library import triton_op, wrap_triton
 
+from fairchem.core.models.uma.common.quaternion.wigner_d_custom_kernels import (
+    quaternion_to_rotation_matrix,
+    quaternion_to_wigner_d_l2_einsum,
+)
+from fairchem.core.models.uma.common.quaternion.wigner_d_hybrid import (
+    edge_rotation_quaternion,
+)
+
 
 @triton.jit
 def _power(x, exponent):
@@ -163,6 +171,68 @@ def rotations(
             num_warps=4,
         )
     return w, inverse
+
+
+@triton.jit
+def _pack_enveloped_rotation(
+    L1, L2, ENV, IDS, W, INV, E, SUBSET: tl.constexpr, BLOCK: tl.constexpr
+):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    edge = i // 81
+    row = i % 81 // 9
+    col = i % 9
+    source = edge
+    if SUBSET:
+        source = tl.load(IDS + edge, edge < E, 0)
+    source = source.to(tl.int64)
+    l1 = (row >= 1) & (row < 4) & (col >= 1) & (col < 4)
+    l2 = (row >= 4) & (col >= 4)
+    a = tl.load(L1 + source * 9 + (row - 1) * 3 + col - 1, (edge < E) & l1, 0)
+    b = tl.load(L2 + source * 25 + (row - 4) * 5 + col - 4, (edge < E) & l2, 0)
+    value = tl.where(
+        l1, a, tl.where(l2, b, tl.where((row == 0) & (col == 0), 1.0, 0.0))
+    )
+    envelope = tl.load(ENV + edge, edge < E, 0)
+    tl.store(W + i, value, edge < E)
+    tl.store(INV + edge * 81 + col * 9 + row, value * envelope, edge < E)
+
+
+@triton_op("fairchem::hip_pack_enveloped_rotation", mutates_args={})
+def pack_enveloped_rotations(
+    l1: torch.Tensor,
+    l2: torch.Tensor,
+    envelope: torch.Tensor,
+    ids: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expand shared rotation blocks and weight their transpose in one pass."""
+    n = envelope.numel()
+    w = l1.new_empty((n, 9, 9))
+    inverse = torch.empty_like(w)
+    if n:
+        wrap_triton(_pack_enveloped_rotation)[(triton.cdiv(n * 81, 256),)](
+            l1,
+            l2,
+            envelope,
+            envelope if ids is None else ids,
+            w,
+            inverse,
+            n,
+            ids is not None,
+            256,
+            num_warps=4,
+        )
+    return w, inverse
+
+
+def exact_rotation_blocks(head, vectors):
+    """Keep the hybrid quaternion and contraction arithmetic for invr."""
+    q = edge_rotation_quaternion(vectors)
+    return (
+        quaternion_to_rotation_matrix(q).contiguous(),
+        quaternion_to_wigner_d_l2_einsum(
+            q, head.backbone.wigner_data.custom_kernels.C_l2
+        ).contiguous(),
+    )
 
 
 def enable_fused_wigner(head, enabled=True):

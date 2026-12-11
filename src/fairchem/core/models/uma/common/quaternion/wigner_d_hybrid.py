@@ -131,6 +131,20 @@ def wigner_d_from_quaternion_hybrid(
 # =============================================================================
 
 
+def edge_rotation_quaternion(edge_distance_vec, gamma=None):
+    """Combine the edge-to-Y alignment and the roll into one quaternion."""
+    normalized = torch.nn.functional.normalize(edge_distance_vec, dim=-1)
+    if gamma is None:
+        gamma = torch.rand(
+            edge_distance_vec.shape[0],
+            dtype=edge_distance_vec.dtype,
+            device=edge_distance_vec.device,
+        ) * 2 * math.pi
+    return quaternion_multiply(
+        quaternion_y_rotation(gamma), quaternion_edge_to_y_stable(normalized)
+    )
+
+
 def axis_angle_wigner_hybrid(
     edge_distance_vec: torch.Tensor,
     lmax: int,
@@ -172,23 +186,7 @@ def axis_angle_wigner_hybrid(
     if edge_distance_vec.dim() == 1:
         edge_distance_vec = edge_distance_vec.unsqueeze(0)
 
-    N = edge_distance_vec.shape[0]
-    device = edge_distance_vec.device
-    dtype = edge_distance_vec.dtype
-
-    # Step 1: Normalize edges
-    edge_normalized = torch.nn.functional.normalize(edge_distance_vec, dim=-1)
-
-    # Step 2: Compute gamma if not provided
-    if gamma is None:
-        gamma = torch.rand(N, dtype=dtype, device=device) * 2 * math.pi
-
-    # Step 3: Compute quaternion (edge -> +Y)
-    q_edge_to_y = quaternion_edge_to_y_stable(edge_normalized)
-
-    # Step 4: Create Y-rotation quaternion and combine with edge->Y
-    q_gamma = quaternion_y_rotation(gamma)
-    q_combined = quaternion_multiply(q_gamma, q_edge_to_y)
+    q_combined = edge_rotation_quaternion(edge_distance_vec, gamma)
 
     # Step 5: Compute Wigner D using hybrid approach
     D = wigner_d_from_quaternion_hybrid(

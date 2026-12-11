@@ -598,7 +598,7 @@ def mixed_scatter(
             else 32
         )
         edge_tile = 4 if tile >= 128 else 32
-        wrap_triton(_segment_rotate)[(nodes * 9, triton.cdiv(c, tile))](
+        wrap_triton(_segment_rotate)[(nodes * 3, triton.cdiv(c, tile))](
             x,
             w,
             ptr,

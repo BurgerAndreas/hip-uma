@@ -7,7 +7,6 @@ import copy
 import pytest
 import torch
 
-from fairchem.core.frozen_hip.edge_precision import half_linear
 from fairchem.core.frozen_hip.loss_scaling import restore_loss_scale, scaled_update
 
 
@@ -79,6 +78,8 @@ def test_overflow_preserves_parameters_and_optimizer_and_resets_growth(norm_only
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_custom_half_kernel_recovers_after_loss_scale_backoff():
+    from fairchem.core.frozen_hip.edge_precision import half_linear
+
     p = torch.nn.Parameter(torch.eye(2, device="cuda"))
     x = torch.ones(1, 2, device="cuda")
     optimizer = torch.optim.AdamW([p], lr=0.01, weight_decay=0, fused=True)

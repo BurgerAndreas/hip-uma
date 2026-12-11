@@ -27,7 +27,11 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 
 from fairchem.core.frozen_hip.cache import AsyncFeatureCacheWriter, feature_namespace
-from fairchem.core.frozen_hip.loss_scaling import restore_loss_scale, scaled_update
+from fairchem.core.frozen_hip.loss_scaling import (
+    AsyncScaledUpdate,
+    restore_loss_scale,
+    scaled_update,
+)
 from fairchem.core.frozen_hip.losses import structure_block_rmse, structure_mae
 from fairchem.core.frozen_hip.model import FrozenHIP, parameter_hash, structure_mse
 from fairchem.core.frozen_hip.packed import (
@@ -591,6 +595,12 @@ def main():
         growth_interval=args.loss_scale_growth_interval,
         enabled=args.dynamic_loss_scale,
     )
+    async_scaled_update = (
+        AsyncScaledUpdate(optimizer, scaler, trainable_params)
+        if args.dynamic_loss_scale
+        and os.environ.get("HIP_UMA_ASYNC_AMP", "1") != "0"
+        else None
+    )
     skipped_updates = 0
     consecutive_overflows = 0
     initial_head_hash = parameter_hash(head)
@@ -885,6 +895,8 @@ def main():
     host_metrics = [0, 0, 0, 0]
     total_samples = 0
     retry_batches = None
+    staged_batches = None
+    staged_error = None
     model.train()
 
     profiler = None
@@ -959,12 +971,11 @@ def main():
             ThreadedDeviceBatchPrefetcher,
         )
 
-        prefetcher = (
-            ThreadedDeviceBatchPrefetcher
-            if args.threaded_prefetch
-            else DeviceBatchPrefetcher
+        if args.threaded_prefetch:
+            return ThreadedDeviceBatchPrefetcher(source, move, device)
+        return DeviceBatchPrefetcher(
+            source, move, device, preload_next=async_scaled_update is None
         )
-        return prefetcher(source, move, device)
 
     if train_iter is not None:
         train_iter = device_iterator(train_iter)
@@ -1453,10 +1464,14 @@ def main():
             if should_stop:
                 break
             with phase("data_load"):
-                host_batches = (
-                    next(train_iter) if retry_batches is None else retry_batches
-                )
-                retry_batches = None
+                if retry_batches is not None:
+                    host_batches, retry_batches = retry_batches, None
+                elif staged_batches is not None:
+                    host_batches, staged_batches = staged_batches, None
+                elif staged_error is not None:
+                    raise staged_error
+                else:
+                    host_batches = next(train_iter)
             if any(
                 int(data.hip_sequence_update) != sequence_updates
                 for data in host_batches
@@ -1572,7 +1587,35 @@ def main():
             with phase("grad_clip"):
                 if args.dynamic_loss_scale:
                     optimizer_in_progress = True
-                    norm, finite = scaled_update(optimizer, scaler, trainable_params)
+                    if async_scaled_update is None:
+                        norm, finite = scaled_update(
+                            optimizer, scaler, trainable_params
+                        )
+                    else:
+                        norm = async_scaled_update.launch()
+                        # Stage one batch while the update and status copy run.
+                        next_step = step + 1
+                        if (
+                            staged_batches is None
+                            and staged_error is None
+                            and next_step < args.steps
+                            and (
+                                not args.benchmark_updates
+                                or next_step < args.benchmark_updates
+                            )
+                            and (
+                                not args.refresh_data_every
+                                or next_step % args.refresh_data_every
+                            )
+                        ):
+                            with phase("data_load"):
+                                try:
+                                    staged_batches = next(train_iter)
+                                except Exception as error:
+                                    # Resolve and commit this update before
+                                    # surfacing a failure to load the next one.
+                                    staged_error = error
+                        finite = async_scaled_update.resolve()
                     optimizer_in_progress = finite
                 else:
                     norm = torch.nn.utils.clip_grad_norm_(
