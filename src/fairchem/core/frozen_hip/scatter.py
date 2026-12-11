@@ -63,6 +63,61 @@ def _m_order(k):
 
 
 @triton.jit
+def _segment_rotate_degree(
+    X,
+    W,
+    PTR,
+    OUT,
+    X1,
+    X2,
+    C: tl.constexpr,
+    BC: tl.constexpr,
+    BE: tl.constexpr,
+    SPLIT: tl.constexpr,
+    START: tl.constexpr,
+    WIDTH: tl.constexpr,
+):
+    atom = tl.program_id(0) // 3
+    channel = tl.program_id(1) * BC + tl.arange(0, BC)
+    edge = tl.load(PTR + atom)
+    end = tl.load(PTR + atom + 1)
+    row = tl.arange(0, BE)
+    totals = ()
+    for _ in tl.static_range(WIDTH):
+        totals += (tl.zeros((BE, BC), tl.float32),)
+    while edge < end:
+        e = (edge + row).to(tl.int64)
+        mask = (e[:, None] < end) & (channel[None, :] < C)
+        values = ()
+        for k in tl.static_range(START, START + WIDTH):
+            m = _m_order(k)
+            if SPLIT:
+                group = tl.where(m < 3, X, tl.where(m < 7, X1, X2))
+                count = tl.where(m < 3, 3, tl.where(m < 7, 4, 2))
+                m -= tl.where(m < 3, 0, tl.where(m < 7, 3, 7))
+            else:
+                group = X
+                count = 9
+            values += (
+                tl.load(
+                    group + (e[:, None] * count + m) * C + channel[None, :], mask, 0
+                ),
+            )
+        next_totals = ()
+        for r in tl.static_range(WIDTH):
+            value = tl.zeros((BE, BC), tl.float32)
+            for j in tl.static_range(WIDTH):
+                rotation = tl.load(W + e * 81 + (START + r) * 9 + START + j, e < end, 0)
+                value += rotation[:, None] * values[j]
+            next_totals += (totals[r] + value,)
+        totals = next_totals
+        edge += BE
+    for r in tl.static_range(WIDTH):
+        result = tl.sum(totals[r], axis=0)
+        tl.store(OUT + (atom * 9 + START + r) * C + channel, result, channel < C)
+
+
+@triton.jit
 def _segment_rotate(
     X,
     W,
@@ -75,39 +130,13 @@ def _segment_rotate(
     X2=None,
     SPLIT: tl.constexpr = False,
 ):
-    atom = tl.program_id(0) // 9
-    coefficient = tl.program_id(0) % 9
-    channel = tl.program_id(1) * BC + tl.arange(0, BC)
-    edge = tl.load(PTR + atom)
-    end = tl.load(PTR + atom + 1)
-    row = tl.arange(0, BE)
-    low = tl.where(coefficient == 0, 0, tl.where(coefficient < 4, 1, 4))
-    width = tl.where(coefficient == 0, 1, tl.where(coefficient < 4, 3, 5))
-    total = tl.zeros((BE, BC), tl.float32)
-    while edge < end:
-        e = (edge + row).to(tl.int64)
-        mask = (e[:, None] < end) & (channel[None, :] < C)
-        value = tl.zeros((BE, BC), tl.float32)
-        for j in tl.static_range(5):
-            if j < width:
-                k = low + j
-                rotation = tl.load(W + e * 81 + coefficient * 9 + k, e < end, 0)
-                m = _m_order(k)
-                if SPLIT:
-                    group = tl.where(m < 3, X, tl.where(m < 7, X1, X2))
-                    count = tl.where(m < 3, 3, tl.where(m < 7, 4, 2))
-                    m -= tl.where(m < 3, 0, tl.where(m < 7, 3, 7))
-                else:
-                    group = X
-                    count = 9
-                x = tl.load(
-                    group + (e[:, None] * count + m) * C + channel[None, :], mask, 0
-                )
-                value += rotation[:, None] * x
-        total += value
-        edge += BE
-    result = tl.sum(total, 0)
-    tl.store(OUT + (atom * 9 + coefficient) * C + channel, result, channel < C)
+    degree = tl.program_id(0) % 3
+    if degree == 0:
+        _segment_rotate_degree(X, W, PTR, OUT, X1, X2, C, BC, BE, SPLIT, 0, 1)
+    elif degree == 1:
+        _segment_rotate_degree(X, W, PTR, OUT, X1, X2, C, BC, BE, SPLIT, 1, 3)
+    else:
+        _segment_rotate_degree(X, W, PTR, OUT, X1, X2, C, BC, BE, SPLIT, 4, 5)
 
 
 @triton_op("fairchem::hip_segment_rotate", mutates_args={})
@@ -121,7 +150,7 @@ def segment_rotate(
         edges, pointers, e, nodes, offset, 32, num_warps=1
     )
     out = x.new_empty((nodes, 9, c))
-    wrap_triton(_segment_rotate)[(nodes * 9, triton.cdiv(c, 32))](
+    wrap_triton(_segment_rotate)[(nodes * 3, triton.cdiv(c, 32))](
         x, w, pointers, out, c, 32, 32, None, None, False, num_warps=4
     )
     return out

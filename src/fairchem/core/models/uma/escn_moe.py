@@ -179,6 +179,12 @@ class eSCNMDMoeBackbone(eSCNMDBackbone, MOLEInterface):
             ).scatter_(0, batch_full[edge_index[1]], 1, reduce="add")
 
             self.global_mole_tensors.mole_sizes = mole_sizes.cpu()
+        if getattr(self, "hip_grouped_mole", False):
+            from fairchem.core.frozen_hip.grouped_mole import (
+                prepare_grouped_mole_layout,
+            )
+
+            prepare_grouped_mole_layout(self.global_mole_tensors, batch_full.device)
 
     def log_MOLE_stats(self):
         if not self.training or self.num_experts == 0:

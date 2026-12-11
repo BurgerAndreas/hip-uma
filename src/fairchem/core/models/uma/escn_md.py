@@ -48,6 +48,7 @@ from fairchem.core.models.uma.nn.embedding import (
     EdgeDegreeEmbedding,
 )
 from fairchem.core.models.uma.nn.execution_backends import (
+    UMASFastGPUBackend,
     get_execution_backend,
 )
 from fairchem.core.models.uma.nn.layer_norm import (
@@ -1398,10 +1399,19 @@ class Hessian_Head(nn.Module, HeadInterface):
         use_invr = (
             getattr(self, "readout_radial_mode", "gaussian") == "inverse_distance"
         )
-        fused_wigner = getattr(self, "fused_wigner", False) and not use_invr
-        complete_message_graph = getattr(self, "complete_message_graph", False)
         distances = data.edge_distance_hessian
         vectors = data.edge_distance_vec_hessian
+        fused_wigner = getattr(self, "fused_wigner", False)
+        exact_invr_wigner = (
+            use_invr
+            and fused_wigner
+            and vectors.is_cuda
+            and vectors.dtype == torch.float32
+            and not vectors.requires_grad
+            and self.backend.prepare_wigner is UMASFastGPUBackend.prepare_wigner
+            and os.environ.get("HIP_UMA_FUSED_INVR_WIGNER", "1") != "0"
+        )
+        complete_message_graph = getattr(self, "complete_message_graph", False)
         edge_index = data.edge_index_hessian
         readout_ids = gamma = readout_gamma = None
         message_cutoff = self.message_cutoff_hessian
@@ -1453,25 +1463,37 @@ class Hessian_Head(nn.Module, HeadInterface):
             if self.backbone.mmax != self.backbone.lmax
             else None
         )
-        wigner, wigner_inv = self._hessian_wigner(
-            vectors,
-            distances,
-            coefficient_index,
-            fused=fused_wigner,
-            gamma=readout_gamma,
-        )
-        wigner_inv_envelope = wigner_inv
-        if not fused_wigner:
-            if use_invr:
-                edge_envelope = inverse_r3_envelope(
-                    distances,
-                    getattr(self, "readout_envelope_scale", 6.0),
-                )
-            else:
+        if use_invr:
+            edge_envelope = inverse_r3_envelope(
+                distances, getattr(self, "readout_envelope_scale", 6.0)
+            )
+        if exact_invr_wigner:
+            from fairchem.core.frozen_hip.wigner import (
+                exact_rotation_blocks,
+                pack_enveloped_rotations,
+            )
+
+            rotation_blocks = exact_rotation_blocks(self, vectors)
+            wigner, wigner_inv_envelope = pack_enveloped_rotations(
+                *rotation_blocks, edge_envelope
+            )
+        else:
+            wigner, wigner_inv = self._hessian_wigner(
+                vectors,
+                distances,
+                coefficient_index,
+                fused=fused_wigner and not use_invr,
+                gamma=readout_gamma,
+            )
+            if not use_invr and not fused_wigner:
                 edge_envelope = self.backbone.envelope(
                     (distances / self.cutoff_hessian).clamp(max=1.0)
                 )
-            wigner_inv_envelope = wigner_inv * edge_envelope.reshape(-1, 1, 1)
+            wigner_inv_envelope = (
+                wigner_inv * edge_envelope.reshape(-1, 1, 1)
+                if use_invr or not fused_wigner
+                else wigner_inv
+            )
 
         atomic_numbers_full = data.get("atomic_numbers_full", data.atomic_numbers)
         source_embedding = self.backbone.source_embedding
@@ -1547,7 +1569,7 @@ class Hessian_Head(nn.Module, HeadInterface):
             msg_edge_index = data.edge_index_hessian[:, msg_ids]
             msg_species = species_for(msg_edge_index)
 
-        if fused_wigner:
+        if fused_wigner and not use_invr:
             msg_vectors = vectors if reuse_readout else data.edge_distance_vec_hessian
             msg_wigner, msg_wigner_inv_envelope = self._hessian_wigner(
                 msg_vectors[msg_ids],
@@ -1557,7 +1579,16 @@ class Hessian_Head(nn.Module, HeadInterface):
                 cutoff=message_cutoff,
             )
         else:
-            if reuse_readout:
+            msg_env = self.backbone.envelope((msg_dist / message_cutoff).clamp(max=1.0))
+            if inside is not None:
+                msg_env = msg_env * inside
+            if exact_invr_wigner:
+                msg_wigner, msg_wigner_inv_envelope = pack_enveloped_rotations(
+                    *rotation_blocks,
+                    msg_env,
+                    None if isinstance(msg_ids, slice) else msg_ids,
+                )
+            elif reuse_readout:
                 msg_wigner, msg_wigner_inv = wigner[msg_ids], wigner_inv[msg_ids]
             else:
                 msg_wigner, msg_wigner_inv = self._hessian_wigner(
@@ -1567,10 +1598,8 @@ class Hessian_Head(nn.Module, HeadInterface):
                     fused=False,
                     gamma=gamma[msg_ids],
                 )
-            msg_env = self.backbone.envelope((msg_dist / message_cutoff).clamp(max=1.0))
-            if inside is not None:
-                msg_env = msg_env * inside
-            msg_wigner_inv_envelope = msg_wigner_inv * msg_env.reshape(-1, 1, 1)
+            if not exact_invr_wigner:
+                msg_wigner_inv_envelope = msg_wigner_inv * msg_env.reshape(-1, 1, 1)
         msg_x_edge = edge_features(
             self.distance_expansion_message(msg_dist), msg_species
         )

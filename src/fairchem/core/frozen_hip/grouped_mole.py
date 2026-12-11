@@ -15,7 +15,6 @@ import torch
 import triton
 import triton.language as tl
 
-from fairchem.core.frozen_hip.kernels import _owner
 from fairchem.core.models.uma.nn.mole import MOLE
 
 
@@ -24,28 +23,25 @@ def _grouped_mm(
     X,
     W,
     BIAS,
-    ROWS,
-    TILES,
+    SCHEDULE,
     Y,
     K: tl.constexpr,
     OUT: tl.constexpr,
-    B,
     WS0,
     WS1,
     WS2,
     HALF: tl.constexpr,
     BIAS_PRESENT: tl.constexpr,
     PRECISION: tl.constexpr,
-    LEVELS: tl.constexpr,
     BM: tl.constexpr = 32,
     BN: tl.constexpr = 64,
     BK: tl.constexpr = 32,
 ):
-    tile = tl.program_id(0)
-    group = _owner(tile, TILES, B, LEVELS)
-    first, last = tl.load(ROWS + group), tl.load(ROWS + group + 1)
-    local = tile - tl.load(TILES + group)
-    row = first + local * BM + tl.arange(0, BM)
+    schedule = SCHEDULE + tl.program_id(0) * 3
+    group = tl.load(schedule)
+    first = tl.load(schedule + 1)
+    last = tl.load(schedule + 2)
+    row = first + tl.arange(0, BM)
     col = tl.program_id(1) * BN + tl.arange(0, BN)
     reduction = tl.arange(0, BK)
     acc = tl.zeros((BM, BN), tl.float32)
@@ -77,6 +73,45 @@ def _grouped_mm(
     )
 
 
+def _layout(globals_, device):
+    sizes = globals_.mole_sizes
+    previous = getattr(globals_, "_hip_grouped_cache", None)
+    if previous is None or previous[0] is not sizes or previous[1] != device:
+        counts = sizes.tolist()
+        previous = (sizes, device, counts, sum(counts), {})
+        globals_._hip_grouped_cache = previous
+    return previous
+
+
+def _schedule(counts, schedules, device, factor, tile_rows):
+    key = (factor, tile_rows)
+    if key not in schedules:
+        tiles = []
+        first = 0
+        for group, edges in enumerate(counts):
+            last = first + edges * factor
+            tiles.extend((group, row, last) for row in range(first, last, tile_rows))
+            first = last
+        schedules[key] = (
+            torch.tensor(tiles, dtype=torch.int64, device="cpu")
+            .reshape(-1, 3)
+            .to(device, non_blocking=True)
+        )
+    return schedules[key]
+
+
+def prepare_grouped_mole_layout(globals_, device):
+    """Build dispatch for the scalar and real/imaginary SO(2) row layouts."""
+    _, _, counts, _, schedules = _layout(globals_, device)
+    half = (
+        torch.is_autocast_enabled("cuda")
+        and torch.get_autocast_dtype("cuda") == torch.float16
+    )
+    tile_rows = 64 if half else 32
+    for factor in (1, 2):
+        _schedule(counts, schedules, device, factor, tile_rows)
+
+
 def grouped_linear(x, weights, bias, globals_, *, fp32_output=False):
     """
     Apply each system's own merged weights without padding or Python GEMM loops.
@@ -92,28 +127,12 @@ def grouped_linear(x, weights, bias, globals_, *, fp32_output=False):
     bm, bn, bk = (64, 128, 64) if half else (32, 64, 32)
     factor = 1 if x.ndim == 2 else x.shape[1]
     flat = x.reshape(-1, x.shape[-1]).contiguous()
-    sizes = globals_.mole_sizes
-    if int(sizes.sum()) * factor != flat.shape[0] or globals_.ac_start_idx != 0:
+    _, _, counts, total, schedules = _layout(globals_, x.device)
+    if total * factor != flat.shape[0] or globals_.ac_start_idx != 0:
         raise ValueError(
             "Grouped inference requires complete, unchunked system segments"
         )
-    previous = getattr(globals_, "_hip_grouped_cache", None)
-    if previous is None or previous[0] is not sizes:
-        previous = (sizes, {})
-        globals_._hip_grouped_cache = previous
-    key = (factor, bm)
-    if key not in previous[1]:
-        rows = torch.cat(
-            (torch.zeros(1, dtype=torch.int64), sizes.long().cumsum(0) * factor)
-        )
-        tile_counts = triton.cdiv(sizes.long() * factor, bm)
-        tiles = torch.cat((torch.zeros(1, dtype=torch.int64), tile_counts.cumsum(0)))
-        previous[1][key] = (
-            rows.to(x.device, non_blocking=True),
-            tiles.to(x.device, non_blocking=True),
-            int(tiles[-1]),
-        )
-    rows, tiles, count = previous[1][key]
+    schedule = _schedule(counts, schedules, x.device, factor, bm)
     if half:
         flat = flat.to(torch.float16)
         # Expert contraction returns interleaved batch strides. Pack once rather
@@ -125,21 +144,18 @@ def grouped_linear(x, weights, bias, globals_, *, fp32_output=False):
         dtype=torch.float32 if fp32_output else torch.float16 if half else x.dtype,
     )
     if flat.shape[0]:
-        _grouped_mm[(count, triton.cdiv(weights.shape[1], bn))](
+        _grouped_mm[(schedule.shape[0], triton.cdiv(weights.shape[1], bn))](
             flat,
             weights,
             bias if bias is not None else flat,
-            rows,
-            tiles,
+            schedule,
             out,
             flat.shape[1],
             weights.shape[1],
-            len(sizes),
             *weights.stride(),
             half,
             bias is not None,
             "tf32x3" if torch.backends.cuda.matmul.allow_tf32 else "ieee",
-            (len(sizes) + 1).bit_length(),
             BM=bm,
             BN=bn,
             BK=bk,
@@ -168,6 +184,7 @@ def enable_grouped_mole(backbone, enabled=True):
     """
     Keep expert mixing and parameters intact; replace frozen GEMM dispatch only.
     """
+    backbone.hip_grouped_mole = enabled
     count = 0
     for name, module in backbone.named_modules():
         if isinstance(module, MOLE):

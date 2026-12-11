@@ -23,7 +23,6 @@ def _node_gradient(
     G,
     PTR,
     OUT,
-    E,
     C: tl.constexpr,
     BC: tl.constexpr,
     BE: tl.constexpr,
@@ -53,8 +52,90 @@ def _node_gradient(
         S2_MODE,
         S2_CHANNEL,
     )
-    atom = tl.program_id(0) // 9
-    coefficient = tl.program_id(0) % 9
+    degree = tl.program_id(0) % 3
+    if degree == 0:
+        _node_gradient_degree(
+            W,
+            EDGES,
+            R,
+            G,
+            PTR,
+            OUT,
+            G1,
+            G2,
+            REV,
+            strides,
+            C,
+            BC,
+            BE,
+            SPLIT,
+            HAS_REV,
+            0,
+            1,
+        )
+    elif degree == 1:
+        _node_gradient_degree(
+            W,
+            EDGES,
+            R,
+            G,
+            PTR,
+            OUT,
+            G1,
+            G2,
+            REV,
+            strides,
+            C,
+            BC,
+            BE,
+            SPLIT,
+            HAS_REV,
+            1,
+            3,
+        )
+    else:
+        _node_gradient_degree(
+            W,
+            EDGES,
+            R,
+            G,
+            PTR,
+            OUT,
+            G1,
+            G2,
+            REV,
+            strides,
+            C,
+            BC,
+            BE,
+            SPLIT,
+            HAS_REV,
+            4,
+            5,
+        )
+
+
+@triton.jit
+def _node_gradient_degree(
+    W,
+    EDGES,
+    R,
+    G,
+    PTR,
+    OUT,
+    G1,
+    G2,
+    REV,
+    strides,
+    C: tl.constexpr,
+    BC: tl.constexpr,
+    BE: tl.constexpr,
+    SPLIT: tl.constexpr,
+    HAS_REV: tl.constexpr,
+    START: tl.constexpr,
+    WIDTH: tl.constexpr,
+):
+    atom = tl.program_id(0) // 3
     channel = tl.program_id(1) * BC + tl.arange(0, BC)
     rows = tl.arange(0, BE)
     edge = tl.load(PTR + atom)
@@ -62,9 +143,9 @@ def _node_gradient(
     first = tl.load(EDGES + edge, edge < end, atom).to(tl.int32)
     molecule_start = tl.minimum(first, atom)
     local_atom = atom - molecule_start
-    low = tl.where(coefficient == 0, 0, tl.where(coefficient < 4, 1, 4))
-    width = tl.where(coefficient == 0, 1, tl.where(coefficient < 4, 3, 5))
-    total = tl.zeros((BE, BC), tl.float32)
+    totals = ()
+    for _ in tl.static_range(WIDTH):
+        totals += (tl.zeros((BE, BC), tl.float32),)
     while edge < end:
         incoming = (edge + rows).to(tl.int64)
         active = incoming < end
@@ -79,61 +160,70 @@ def _node_gradient(
                 tl.int64
             )
         mask = active[:, None] & (channel[None, :] < C)
-        value = tl.zeros((BE, BC), tl.float32)
-        for j in tl.static_range(5):
-            if j < width:
-                row = low + j
-                m = _m_order(row)
-                radial_row = _radial_row(m)
+        incoming_values = ()
+        reverse_values = ()
+        for row in tl.static_range(START, START + WIDTH):
+            m = _m_order(row)
+            radial_row = _radial_row(m)
+            ri = tl.load(
+                R
+                + (incoming[:, None] * 6 + radial_row) * (2 * C)
+                + C
+                + channel[None, :],
+                mask,
+                0,
+            ).to(tl.float32)
+            gi = _load_modal_gradient(
+                G,
+                G1,
+                G2,
+                incoming[:, None],
+                m,
+                C + channel[None, :],
+                mask,
+                C,
+                SPLIT,
+                strides,
+            ).to(tl.float32)
+            rr = tl.load(
+                R + (reverse[:, None] * 6 + radial_row) * (2 * C) + channel[None, :],
+                mask,
+                0,
+            ).to(tl.float32)
+            gr = _load_modal_gradient(
+                G,
+                G1,
+                G2,
+                reverse[:, None],
+                m,
+                channel[None, :],
+                mask,
+                C,
+                SPLIT,
+                strides,
+            ).to(tl.float32)
+            incoming_values += (ri * gi,)
+            reverse_values += (rr * gr,)
+        next_totals = ()
+        for r in tl.static_range(WIDTH):
+            coefficient = START + r
+            value = tl.zeros((BE, BC), tl.float32)
+            for j in tl.static_range(WIDTH):
+                row = START + j
                 wi = tl.load(W + incoming * 81 + row * 9 + coefficient, active, 0)
                 wr = tl.load(W + reverse * 81 + row * 9 + coefficient, active, 0)
-                ri = tl.load(
-                    R
-                    + (incoming[:, None] * 6 + radial_row) * (2 * C)
-                    + C
-                    + channel[None, :],
-                    mask,
-                    0,
-                ).to(tl.float32)
-                gi = _load_modal_gradient(
-                    G,
-                    G1,
-                    G2,
-                    incoming[:, None],
-                    m,
-                    C + channel[None, :],
-                    mask,
-                    C,
-                    SPLIT,
-                    strides,
-                ).to(tl.float32)
-                rr = tl.load(
-                    R
-                    + (reverse[:, None] * 6 + radial_row) * (2 * C)
-                    + channel[None, :],
-                    mask,
-                    0,
-                ).to(tl.float32)
-                gr = _load_modal_gradient(
-                    G,
-                    G1,
-                    G2,
-                    reverse[:, None],
-                    m,
-                    channel[None, :],
-                    mask,
-                    C,
-                    SPLIT,
-                    strides,
-                ).to(tl.float32)
-                value += wi[:, None] * (ri * gi) + wr[:, None] * (rr * gr)
-        total += value
+                value += (
+                    wi[:, None] * incoming_values[j] + wr[:, None] * reverse_values[j]
+                )
+            next_totals += (totals[r] + value,)
+        totals = next_totals
         edge += BE
-    tl.store(
-        OUT + (atom * 9 + coefficient) * C + channel,
-        tl.sum(total, axis=0),
-        channel < C,
-    )
+    for r in tl.static_range(WIDTH):
+        tl.store(
+            OUT + (atom * 9 + START + r) * C + channel,
+            tl.sum(totals[r], axis=0),
+            channel < C,
+        )
 
 
 @triton_op("fairchem::hip_radial_target_offsets", mutates_args={})
@@ -178,7 +268,7 @@ def segmented_radial_dx(
     """
     if (gradient1 is None) != (gradient2 is None):
         raise ValueError("Both additional angular gradient groups are required")
-    e, c = edges.shape[1], radial.shape[-1] // 12
+    c = radial.shape[-1] // 12
     if ptr is None:
         ptr = radial_target_offsets(edges, nodes)
     if subset and reverse is None:
@@ -189,14 +279,13 @@ def segmented_radial_dx(
         else _UNUSED_MODAL_STRIDES
     )
     out = torch.empty((nodes, 9, c), device=radial.device, dtype=torch.float32)
-    wrap_triton(_node_gradient)[(nodes * 9, triton.cdiv(c, channel_tile))](
+    wrap_triton(_node_gradient)[(nodes * 3, triton.cdiv(c, channel_tile))](
         w,
         edges,
         radial,
         gradient,
         ptr,
         out,
-        e,
         c,
         channel_tile,
         edge_tile,

@@ -17,13 +17,14 @@ from fairchem.core.frozen_hip.graphs import CUDA_CAPTURE_LOCK
 class DeviceBatchPrefetcher:
     """Retain one prepared batch and track its tensors across CUDA streams."""
 
-    def __init__(self, source, move, device):
+    def __init__(self, source, move, device, *, preload_next=True):
         self.source = source
         self.move = move
         self.device = device
         self.stream = torch.cuda.Stream(device=device)
         self.pending = None
         self.exhausted = False
+        self.preload_next = preload_next
 
     def __iter__(self):
         return self
@@ -54,7 +55,9 @@ class DeviceBatchPrefetcher:
 
         for data in batch:
             data.apply(record)
-        self._preload()
+        self.pending = None
+        if self.preload_next:
+            self._preload()
         return batch
 
     def _shutdown_workers(self):
