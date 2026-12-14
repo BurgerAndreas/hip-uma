@@ -8,7 +8,7 @@
 # Each job resumes latest.pt of the run folder. Jobs that start after the target
 # is reached, or after `touch $ROOT/runs/$RUN_NAME/STOP`, end at once; cancel
 # them with `scancel $(cat $ROOT/runs/$RUN_NAME/chain_jobs)`.
-# Other settings pass through the environment (see balam_train_v2.sbatch).
+# Other settings pass through the environment (see balam_train.sbatch).
 set -euo pipefail
 
 : "${RUN_NAME:?Set RUN_NAME}"
@@ -16,7 +16,7 @@ set -euo pipefail
 : "${ROOT:=/scratch/aburger/hip-uma-v2-train}"
 export RUN_NAME TARGET_STEPS ROOT
 count=${1:-6}
-script="$(cd "$(dirname "$0")" && pwd)/balam_train_v2.sbatch"
+script="$(cd "$(dirname "$0")" && pwd)/balam_train.sbatch"
 mkdir -p "$ROOT/logs" "$ROOT/runs/$RUN_NAME"
 
 previous=""

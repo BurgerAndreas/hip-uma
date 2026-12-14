@@ -122,22 +122,31 @@ def parse_args():
         "--dataset-revision", default="7ce83e7425649619c9f85dad485bb2cfd7ee12bd"
     )
     p.add_argument("--head-experts", type=int, default=0)
-    p.add_argument("--head-charge-spin", action="store_true")
+    p.add_argument(
+        "--head-charge-spin",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
     p.add_argument(
         "--head-charge-spin-mode",
         choices=("extensive", "intensive_bounded"),
-        default="extensive",
+        default="intensive_bounded",
     )
     p.add_argument("--head-charge-spin-gain-scale", type=float, default=1.0)
-    p.add_argument("--head-message-cutoff", type=float, default=None)
-    p.add_argument("--head-readout-cutoff", type=float, default=100.0)
+    p.add_argument("--head-message-cutoff", type=float, default=12.0)
+    p.add_argument("--head-readout-cutoff", type=float, default=20.0)
     p.add_argument(
         "--head-readout-radial",
-        choices=("gaussian", "inverse_distance"),
-        default="gaussian",
+        choices=("gaussian", "inverse_distance", "tapered_inverse_distance"),
+        default="tapered_inverse_distance",
     )
-    p.add_argument("--head-readout-envelope-scale", type=float, default=6.0)
-    p.add_argument("--head-structural-asr", action="store_true")
+    p.add_argument("--head-readout-envelope-scale", type=float, default=8.0)
+    p.add_argument("--head-readout-taper-fraction", type=float, default=0.8)
+    p.add_argument(
+        "--head-structural-asr",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
     p.add_argument("--checkpoint-every", type=int, default=500)
     p.add_argument("--validate-every", type=int, default=400000)
     p.add_argument("--validation-manifest", type=Path)
@@ -366,6 +375,7 @@ def main():
             ("head_readout_cutoff", 100.0),
             ("head_readout_radial", "gaussian"),
             ("head_readout_envelope_scale", 6.0),
+            ("head_readout_taper_fraction", 0.8),
             ("head_structural_asr", False),
             ("head_precision", "fp32"),
             ("loss_scale", 1.0),
@@ -456,6 +466,7 @@ def main():
         head_readout_cutoff=args.head_readout_cutoff,
         head_readout_radial=args.head_readout_radial,
         head_readout_envelope_scale=args.head_readout_envelope_scale,
+        head_readout_taper_fraction=args.head_readout_taper_fraction,
         head_structural_asr=args.head_structural_asr,
         train_base=args.train_base,
     )
@@ -673,6 +684,11 @@ def main():
             raise ValueError("Resume requires the same head readout cutoff")
         if state.get("head_readout_radial", "gaussian") != args.head_readout_radial:
             raise ValueError("Resume requires the same head readout radial mode")
+        if (
+            state.get("head_readout_taper_fraction", 0.8)
+            != args.head_readout_taper_fraction
+        ):
+            raise ValueError("Resume requires the same head readout taper fraction")
         saved_loss = state.get("loss_name", "mse")
         if args.eval_only:
             args.loss = saved_loss
@@ -1159,6 +1175,7 @@ def main():
             "head_readout_cutoff": args.head_readout_cutoff,
             "head_readout_radial": args.head_readout_radial,
             "head_readout_envelope_scale": args.head_readout_envelope_scale,
+            "head_readout_taper_fraction": args.head_readout_taper_fraction,
             "head_structural_asr": args.head_structural_asr,
             "loss_scale": args.loss_scale,
             "dynamic_loss_scale": args.dynamic_loss_scale,
@@ -1839,6 +1856,7 @@ def main():
         args.head_readout_cutoff = state.get("head_readout_cutoff", 100.0)
         args.head_readout_radial = state.get("head_readout_radial", "gaussian")
         args.head_readout_envelope_scale = state.get("head_readout_envelope_scale", 6.0)
+        args.head_readout_taper_fraction = state.get("head_readout_taper_fraction", 0.8)
         args.head_structural_asr = state.get("head_structural_asr", False)
         args.backbone_precision = state.get("backbone_precision", "fp32")
         args.backbone_graph_version = state.get("backbone_graph_version", 2)

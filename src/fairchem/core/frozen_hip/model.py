@@ -52,6 +52,7 @@ class FrozenHIP(nn.Module):
         head_readout_cutoff=100.0,
         head_readout_radial="gaussian",
         head_readout_envelope_scale=6.0,
+        head_readout_taper_fraction=0.8,
         head_structural_asr=False,
         train_base=False,
     ):
@@ -90,6 +91,7 @@ class FrozenHIP(nn.Module):
             message_cutoff_hessian=head_message_cutoff,
             readout_radial_mode=head_readout_radial,
             readout_envelope_scale=head_readout_envelope_scale,
+            readout_taper_fraction=head_readout_taper_fraction,
             structural_asr=head_structural_asr,
         ).to(device)
         if head_experts:

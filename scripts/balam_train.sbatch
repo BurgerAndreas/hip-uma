@@ -1,5 +1,5 @@
 #!/bin/bash
-#SBATCH --job-name=hip-uma-v2
+#SBATCH --job-name=hip-uma
 #SBATCH --partition=compute
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
@@ -7,16 +7,13 @@
 #SBATCH --gpus-per-node=1
 #SBATCH --time=12:00:00
 #SBATCH --signal=B:USR1@600
-#SBATCH --output=/scratch/aburger/hip-uma-v2-train/logs/%x-%j.out
-# HIP-UMA v2 head on SciNet Balam (A100 40 GB): one allocation of the segment chain.
+#SBATCH --output=/scratch/aburger/hip-uma-train/logs/%x-%j.out
+# HIP-UMA head on SciNet Balam (A100 40 GB): one allocation of the segment chain.
 # scripts/train_frozen_hip_segment.sh resumes latest.pt. One allocation does not
 # queue the next one; scripts/balam_submit_chain.sh N queues N dependent
-# allocations of this file. Settings: PLAN_TRAIN_v2.md.
+# allocations of this file. Settings: PLAN_TRAIN.md.
 #
-#   First start (cut20):  RUN_NAME=v2-cut20 TARGET_STEPS=500000 bash scripts/balam_submit_chain.sh 6
-#   First start (invr):   RUN_NAME=v2-invr TARGET_STEPS=500000 HEAD_READOUT_CUTOFF=100.0 \
-#                         HEAD_READOUT_RADIAL=inverse_distance bash scripts/balam_submit_chain.sh 6
-#   Phase 2:              RUN_NAME=v2-cut20 TARGET_STEPS=2000000 bash scripts/balam_submit_chain.sh 16
+#   Start:        RUN_NAME=hip-uma-omol25 TARGET_STEPS=2000000 bash scripts/balam_submit_chain.sh 16
 #   Stop:         touch $ROOT/runs/$RUN_NAME/STOP
 #   Smoke test:   SBATCH_TIMELIMIT=00:20:00 RUN_NAME=smoke TARGET_STEPS=600 \
 #                 SEGMENT_SECONDS=240 CHECKPOINT_EVERY=100 bash scripts/balam_submit_chain.sh 4
@@ -49,12 +46,12 @@ export CODE_REVISION="${CODE_REVISION:-}"
 # 11.5 h of training in a 12 h allocation; the rest is for the last checkpoint.
 export SEGMENT_SECONDS="${SEGMENT_SECONDS:-41400}"
 export LOSS_NAME=block-rmse
-# v2 head (cut20 default; override HEAD_READOUT_CUTOFF=100.0 HEAD_READOUT_RADIAL=inverse_distance for invr).
+# Finite-cutoff head defaults (tapered inverse-distance readout at 20 A).
 export HEAD_LAYERS=2 HEAD_WIDTH_MULTIPLIER=2
 export HEAD_MESSAGE_CUTOFF="${HEAD_MESSAGE_CUTOFF:-12.0}"
 export HEAD_READOUT_CUTOFF="${HEAD_READOUT_CUTOFF:-20.0}"
-export HEAD_READOUT_RADIAL="${HEAD_READOUT_RADIAL:-gaussian}"
-export HEAD_READOUT_ENVELOPE_SCALE="${HEAD_READOUT_ENVELOPE_SCALE:-6.0}"
+export HEAD_READOUT_RADIAL="${HEAD_READOUT_RADIAL:-tapered_inverse_distance}"
+export HEAD_READOUT_ENVELOPE_SCALE="${HEAD_READOUT_ENVELOPE_SCALE:-8.0}"
 export HEAD_STRUCTURAL_ASR=1 HEAD_CHARGE_SPIN=1 HEAD_CHARGE_SPIN_MODE=intensive_bounded
 export HEAD_CHARGE_SPIN_GAIN_SCALE=1.0
 # 40 GB GPU: 393,216 pairs run out of memory; 196,608 peak at 28 GB.

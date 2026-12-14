@@ -1,12 +1,21 @@
-# HIP-UMA Notes
+# HIP-UMA
 
-This fork adds Hessian prediction support for UMA, following [Hessian Interatomic Potentials (HIP)](https://arxiv.org/abs/2509.21624). We train on the HORM-T1x dataset.
+This fork adds direct Hessian prediction heads to UMA, following [Hessian Interatomic Potentials (HIP)](https://arxiv.org/abs/2509.21624).
+
+## OMol25 Frozen-Backbone Checkpoints (UMA-S-1.2)
+
+The OMol25 frozen-backbone checkpoints are hosted in [`andreasburger/hip`](https://huggingface.co/andreasburger/hip/tree/main/hip-uma/omol25). They preserve exact UMA-S-1.2 energies and forces (zero energy/force drift) and store `head_message_cutoff = 12.0` and `head_readout_cutoff = 20.0` directly in the checkpoint:
+
+| Model | Description | Hugging Face path | SHA-256 |
+|---|---|---|---|
+| **HIP-UMA-DFT** *(Recommended default)* | 2M distilled + 1k tail-anchored replay $\omega$B97M-D4 DFT fine-tuned | `hip-uma/omol25/hip-uma-dft/checkpoint.pt` | `2bc501b00e5fd707eb30080e60e29937610364fac242fac3b3fb0f46417682c8` |
+| **HIP-UMA** | Pure 2M UMA-S-1.2 autograd Hessian surrogate (no DFT fine-tuning) | `hip-uma/omol25/hip-uma/checkpoint.pt` | `f78916e2812d538f0756805720362cad02422bffb5a30900930b16dd035e08ab` |
+
+## Legacy HORM-T1x Checkpoints
 
 Example run: https://api.wandb.ai/links/andreas-burger/ckdi5mnn
 
-## HIP-UMA Checkpoints
-
-The final full-data models are hosted in the
+The earlier HORM-T1x models are hosted in the
 [`andreasburger/hip`](https://huggingface.co/andreasburger/hip/tree/main/hip-uma)
 Hugging Face repository:
 

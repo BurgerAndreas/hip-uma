@@ -1238,6 +1238,28 @@ def inverse_r3_envelope(dist: torch.Tensor, scale: float = 6.0) -> torch.Tensor:
     return (s2 / (dist.square() + s2)).pow(1.5)
 
 
+def tapered_inverse_r3_envelope(
+    dist: torch.Tensor,
+    scale: float = 8.0,
+    cutoff: float = 20.0,
+    taper_fraction: float = 0.8,
+) -> torch.Tensor:
+    """HIP v3 envelope: O(1/r^3) decay smoothly cosine-tapered to exact zero at cutoff.
+
+    Equals (scale^2 / (r^2 + scale^2))^(3/2) for r <= r_on (= taper_fraction * cutoff),
+    multiplied by 0.5 * (1 + cos(pi * (r - r_on) / (cutoff - r_on))) on [r_on, cutoff],
+    and exact 0 for r >= cutoff (C^1 continuous everywhere).
+    """
+    base = inverse_r3_envelope(dist, scale)
+    c = float(cutoff)
+    r_on = float(taper_fraction) * c
+    if c <= 0.0 or r_on >= c:
+        return base
+    u = ((dist - r_on) / (c - r_on)).clamp(0.0, 1.0)
+    taper = 0.5 * (1.0 + torch.cos(torch.pi * u))
+    return base * taper
+
+
 class Hessian_Head(nn.Module, HeadInterface):
     def __init__(
         self,
@@ -1251,6 +1273,7 @@ class Hessian_Head(nn.Module, HeadInterface):
         message_cutoff_hessian: float | None = None,
         readout_radial_mode: str = "gaussian",
         readout_envelope_scale: float = 6.0,
+        readout_taper_fraction: float = 0.8,
         structural_asr: bool = False,
     ) -> None:
         super().__init__()
@@ -1258,7 +1281,11 @@ class Hessian_Head(nn.Module, HeadInterface):
             raise ValueError("Hessian_Head requires backbone.lmax >= 2")
         if num_layers_hessian < 0:
             raise ValueError("num_layers_hessian must be non-negative")
-        if readout_radial_mode not in ("gaussian", "inverse_distance"):
+        if readout_radial_mode not in (
+            "gaussian",
+            "inverse_distance",
+            "tapered_inverse_distance",
+        ):
             raise ValueError(f"Unsupported readout_radial_mode: {readout_radial_mode}")
 
         object.__setattr__(self, "_backbone_ref", weakref.ref(backbone))
@@ -1267,6 +1294,7 @@ class Hessian_Head(nn.Module, HeadInterface):
         self.cutoff_hessian = float(cutoff_hessian)
         self.readout_radial_mode = readout_radial_mode
         self.readout_envelope_scale = float(readout_envelope_scale)
+        self.readout_taper_fraction = float(readout_taper_fraction)
         self.structural_asr = bool(structural_asr)
         self.message_cutoff_hessian = (
             float(message_cutoff_hessian)
@@ -1338,7 +1366,7 @@ class Hessian_Head(nn.Module, HeadInterface):
         )
         self.node_projection = SO3_Linear(channels, 1, lmax=2)
         self.edge_projection = SO3_Linear(channels, 1, lmax=2)
-        if self.readout_radial_mode == "inverse_distance":
+        if self.readout_radial_mode in ("inverse_distance", "tapered_inverse_distance"):
             self.distance_expansion_hessian = InverseDistanceBasis(
                 backbone.num_distance_basis, sigma=1.0
             )
@@ -1396,8 +1424,10 @@ class Hessian_Head(nn.Module, HeadInterface):
             assembly_indices=not hasattr(data, "hip_pair_targets"),
         )
 
-        use_invr = (
-            getattr(self, "readout_radial_mode", "gaussian") == "inverse_distance"
+        radial_mode = getattr(self, "readout_radial_mode", "gaussian")
+        use_invr = radial_mode in ("inverse_distance", "tapered_inverse_distance")
+        untapered_invr = radial_mode == "inverse_distance" and (
+            self.cutoff_hessian is None or self.cutoff_hessian >= 100.0
         )
         distances = data.edge_distance_hessian
         vectors = data.edge_distance_vec_hessian
@@ -1415,15 +1445,15 @@ class Hessian_Head(nn.Module, HeadInterface):
         edge_index = data.edge_index_hessian
         readout_ids = gamma = readout_gamma = None
         message_cutoff = self.message_cutoff_hessian
-        # Inverse-distance envelopes have a nonzero tail. Grouped experts
-        # and tuned message kernels without an explicit cutoff need full pairs.
+        # Untapered inverse-distance envelopes have a nonzero tail; tapered_inverse_distance
+        # vanishes exactly at cutoff_hessian so sparse readout filtering is exact.
         if (
             self.cutoff_hessian is not None
             and getattr(self, "sparse_readout", True)
             and os.environ.get("HIP_UMA_SPARSE_READOUT", "0") == "1"
             and getattr(self, "projected_readout", False)
             and not complete_message_graph
-            and not use_invr
+            and not untapered_invr
             and not hasattr(self, "hip_mole_router")
             and not (
                 message_cutoff is None
@@ -1463,10 +1493,21 @@ class Hessian_Head(nn.Module, HeadInterface):
             if self.backbone.mmax != self.backbone.lmax
             else None
         )
-        if use_invr:
+        if radial_mode == "tapered_inverse_distance":
+            edge_envelope = tapered_inverse_r3_envelope(
+                distances,
+                getattr(self, "readout_envelope_scale", 8.0),
+                self.cutoff_hessian,
+                getattr(self, "readout_taper_fraction", 0.8),
+            )
+        elif radial_mode == "inverse_distance":
             edge_envelope = inverse_r3_envelope(
                 distances, getattr(self, "readout_envelope_scale", 6.0)
             )
+            if self.cutoff_hessian is not None and self.cutoff_hessian < 100.0:
+                edge_envelope = edge_envelope * (
+                    distances < self.cutoff_hessian
+                ).to(edge_envelope.dtype)
         if exact_invr_wigner:
             from fairchem.core.frozen_hip.wigner import (
                 exact_rotation_blocks,

@@ -132,11 +132,22 @@ def edge_features(
     )
     if not fused:
         if use_invr_envelope:
-            from fairchem.core.models.uma.escn_md import inverse_r3_envelope
+            from fairchem.core.models.uma.escn_md import (
+                inverse_r3_envelope,
+                tapered_inverse_r3_envelope,
+            )
 
-            envelope = inverse_r3_envelope(
-                dist, getattr(head, "readout_envelope_scale", 6.0)
-            ).reshape(-1, 1, 1)
+            if getattr(head, "readout_radial_mode", "gaussian") == "tapered_inverse_distance":
+                envelope = tapered_inverse_r3_envelope(
+                    dist,
+                    getattr(head, "readout_envelope_scale", 8.0),
+                    scale,
+                    getattr(head, "readout_taper_fraction", 0.8),
+                ).reshape(-1, 1, 1)
+            else:
+                envelope = inverse_r3_envelope(
+                    dist, getattr(head, "readout_envelope_scale", 6.0)
+                ).reshape(-1, 1, 1)
         else:
             envelope = backbone.envelope((dist / scale).clamp(max=1.0)).reshape(
                 -1, 1, 1
@@ -172,6 +183,26 @@ def _check(head, data):
         raise ValueError("Chunked Hessians require a nonperiodic Hessian graph")
     if getattr(head, "requires_mole_routing", True) or hasattr(head, "hip_mole_router"):
         raise ValueError("Chunked Hessians require a head without MoLE routing")
+
+
+def _resolve_readout_cutoff(head, cutoff, *, legacy_fallback=None):
+    """Use explicit cutoff, else checkpoint's head.cutoff_hessian when finite (<100 A), else legacy_fallback."""
+    if cutoff is not None:
+        return None if math.isinf(float(cutoff)) else float(cutoff)
+    hc = getattr(head, "cutoff_hessian", None)
+    if hc is not None and float(hc) < 100.0:
+        return float(hc)
+    return legacy_fallback
+
+
+def _resolve_charge_clamp(head, charge_clamp):
+    """Disable legacy extensive charge clamping when head uses intensive_bounded conditioning."""
+    if charge_clamp is None:
+        return None
+    cond = getattr(head, "hip_charge_spin", None)
+    if cond is not None and getattr(cond, "mode", None) == "intensive_bounded":
+        return None
+    return charge_clamp
 
 
 def _clamped_charge(charge, charge_clamp):
@@ -298,6 +329,8 @@ def predict(
     if output_format not in ("dense", "blocks"):
         raise ValueError("output_format must be dense or blocks")
     asr = bool(asr or getattr(head, "structural_asr", False))
+    cutoff = _resolve_readout_cutoff(head, cutoff, legacy_fallback=None)
+    charge_clamp = _resolve_charge_clamp(head, charge_clamp)
     n = data.pos.shape[0]
     if edge_index is None:
         edge_index = pair_list(data.pos, cutoff)
@@ -320,8 +353,9 @@ def predict(
         msg_edges = edge_index
         gamma_msg = gamma
 
-    use_invr_readout = (
-        getattr(head, "readout_radial_mode", "gaussian") == "inverse_distance"
+    use_invr_readout = getattr(head, "readout_radial_mode", "gaussian") in (
+        "inverse_distance",
+        "tapered_inverse_distance",
     )
 
     def chunks():
@@ -397,7 +431,7 @@ def predict_hvp(
     direction,
     *,
     chunk_edges=65536,
-    cutoff=9.0,
+    cutoff=None,
     msg_cutoff=None,
     asr=True,
     charge_clamp=4.0,
@@ -434,6 +468,8 @@ def predict_hvp(
     if chunk_edges < 1:
         raise ValueError("chunk_edges must be positive")
     asr = bool(asr or getattr(head, "structural_asr", False))
+    cutoff = _resolve_readout_cutoff(head, cutoff, legacy_fallback=9.0)
+    charge_clamp = _resolve_charge_clamp(head, charge_clamp)
     n = data.pos.shape[0]
     v = torch.as_tensor(direction, device=data.pos.device, dtype=torch.float64).reshape(n, 3)
 
@@ -467,8 +503,9 @@ def predict_hvp(
         d64 = node_blocks.double()
         hv = ((d64 + d64.transpose(1, 2)) @ v[..., None]).squeeze(-1)
 
-    use_invr_readout = (
-        getattr(head, "readout_radial_mode", "gaussian") == "inverse_distance"
+    use_invr_readout = getattr(head, "readout_radial_mode", "gaussian") in (
+        "inverse_distance",
+        "tapered_inverse_distance",
     )
     for begin in range(0, total, chunk_edges):
         edges = edge_index[:, begin : begin + chunk_edges]
