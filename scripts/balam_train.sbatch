@@ -24,7 +24,7 @@ set -euo pipefail
 
 : "${RUN_NAME:?Set RUN_NAME}"
 : "${TARGET_STEPS:?Set TARGET_STEPS}"
-: "${ROOT:=/scratch/aburger/hip-uma-v2-train}"
+: "${ROOT:=/scratch/aburger/hip-uma-train}"
 : "${ASSETS:=/scratch/aburger/hip-ft-profile-20261126}"
 : "${TRAIN_DATA:=/scratch/aburger/hip-uma-train-data-20261201/expanded-heads-20261022/data}"
 export RUN_NAME TARGET_STEPS ROOT ASSETS TRAIN_DATA
