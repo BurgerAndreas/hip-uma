@@ -1400,13 +1400,26 @@ class Hessian_Head(nn.Module, HeadInterface):
         return backbone
 
     def _hessian_wigner(
-        self, vectors, distances, coefficient_index, *, fused, gamma=None, cutoff=None
+        self,
+        vectors,
+        distances,
+        coefficient_index,
+        *,
+        fused,
+        gamma=None,
+        cutoff=None,
+        envelope_mode="polynomial",
     ):
         if fused:
             from fairchem.core.frozen_hip.wigner import frozen_wigner
 
             wigner, wigner_inv = frozen_wigner(
-                self, vectors, distances, gamma=gamma, cutoff=cutoff
+                self,
+                vectors,
+                distances,
+                gamma=gamma,
+                cutoff=cutoff,
+                envelope_mode=envelope_mode,
             )
         else:
             wigner, wigner_inv = self.backbone._get_rotmat_and_wigner(vectors, gamma)
@@ -1432,14 +1445,24 @@ class Hessian_Head(nn.Module, HeadInterface):
         distances = data.edge_distance_hessian
         vectors = data.edge_distance_vec_hessian
         fused_wigner = getattr(self, "fused_wigner", False)
-        exact_invr_wigner = (
+        invr_wigner_env = os.environ.get("HIP_UMA_FUSED_INVR_WIGNER", "1")
+        fused_invr_wigner = (
             use_invr
             and fused_wigner
             and vectors.is_cuda
             and vectors.dtype == torch.float32
             and not vectors.requires_grad
+            and (invr_wigner_env == "fused" or (invr_wigner_env != "0" and not self.training))
+        )
+        exact_invr_wigner = (
+            use_invr
+            and fused_wigner
+            and not fused_invr_wigner
+            and vectors.is_cuda
+            and vectors.dtype == torch.float32
+            and not vectors.requires_grad
             and self.backend.prepare_wigner is UMASFastGPUBackend.prepare_wigner
-            and os.environ.get("HIP_UMA_FUSED_INVR_WIGNER", "1") != "0"
+            and invr_wigner_env != "0"
         )
         complete_message_graph = getattr(self, "complete_message_graph", False)
         edge_index = data.edge_index_hessian
@@ -1508,7 +1531,17 @@ class Hessian_Head(nn.Module, HeadInterface):
                 edge_envelope = edge_envelope * (
                     distances < self.cutoff_hessian
                 ).to(edge_envelope.dtype)
-        if exact_invr_wigner:
+        if fused_invr_wigner:
+            wigner, wigner_inv_envelope = self._hessian_wigner(
+                vectors,
+                distances,
+                coefficient_index,
+                fused=True,
+                gamma=readout_gamma,
+                cutoff=self.cutoff_hessian,
+                envelope_mode=radial_mode,
+            )
+        elif exact_invr_wigner:
             from fairchem.core.frozen_hip.wigner import (
                 exact_rotation_blocks,
                 pack_enveloped_rotations,
@@ -1610,7 +1643,7 @@ class Hessian_Head(nn.Module, HeadInterface):
             msg_edge_index = data.edge_index_hessian[:, msg_ids]
             msg_species = species_for(msg_edge_index)
 
-        if fused_wigner and not use_invr:
+        if fused_wigner and (not use_invr or fused_invr_wigner):
             msg_vectors = vectors if reuse_readout else data.edge_distance_vec_hessian
             msg_wigner, msg_wigner_inv_envelope = self._hessian_wigner(
                 msg_vectors[msg_ids],
@@ -1618,6 +1651,7 @@ class Hessian_Head(nn.Module, HeadInterface):
                 coefficient_index,
                 fused=True,
                 cutoff=message_cutoff,
+                envelope_mode="polynomial",
             )
         else:
             msg_env = self.backbone.envelope((msg_dist / message_cutoff).clamp(max=1.0))

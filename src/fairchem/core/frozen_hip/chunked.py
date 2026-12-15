@@ -25,23 +25,196 @@ from fairchem.core.models.uma.hessian_pred_utils import irreps_to_cartesian_matr
 from fairchem.core.models.uma.outputs import get_l_component_range
 
 
-def pair_list(pos, cutoff=None, rows=1024):
+_CELL_KERNELS = None
+
+
+def _get_cell_kernels():
+    global _CELL_KERNELS
+    if _CELL_KERNELS is not None:
+        return _CELL_KERNELS
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _cell_count(
+        POS, INV_ORDER, ATOM_CELL, NB_START, NB_END, COUNTS, N, C2: tl.constexpr, BLOCK_J: tl.constexpr
+    ):
+        t = tl.program_id(0)
+        if t >= N:
+            return
+        t64 = t.to(tl.int64)
+        a = tl.load(INV_ORDER + t64)
+        a64 = a.to(tl.int64)
+        px = tl.load(POS + a64 * 3)
+        py = tl.load(POS + a64 * 3 + 1)
+        pz = tl.load(POS + a64 * 3 + 2)
+        c64 = tl.load(ATOM_CELL + a64).to(tl.int64)
+        cnt = tl.zeros((), dtype=tl.int32)
+        offs = tl.arange(0, BLOCK_J)
+        for k in range(27):
+            s0 = tl.load(NB_START + c64 * 27 + k)
+            s1 = tl.load(NB_END + c64 * 27 + k)
+            j = s0
+            while j < s1:
+                idx = j + offs
+                valid = idx < s1
+                idx64 = idx.to(tl.int64)
+                qx = tl.load(POS + idx64 * 3, valid, 0.0)
+                qy = tl.load(POS + idx64 * 3 + 1, valid, 0.0)
+                qz = tl.load(POS + idx64 * 3 + 2, valid, 0.0)
+                dx = qx - px
+                dy = qy - py
+                dz = qz - pz
+                d2 = dx * dx + dy * dy + dz * dz
+                keep = valid & (idx != a) & (d2 <= C2)
+                cnt += tl.sum(keep.to(tl.int32), axis=0)
+                j += BLOCK_J
+        tl.store(COUNTS + t64, cnt.to(tl.int64))
+
+    @triton.jit
+    def _cell_write(
+        POS, INV_ORDER, ATOM_CELL, NB_START, NB_END, ORDER, PTR, EI, N, TOTAL_E, C2: tl.constexpr, BLOCK_J: tl.constexpr
+    ):
+        t = tl.program_id(0)
+        if t >= N:
+            return
+        t64 = t.to(tl.int64)
+        a = tl.load(INV_ORDER + t64)
+        a64 = a.to(tl.int64)
+        px = tl.load(POS + a64 * 3)
+        py = tl.load(POS + a64 * 3 + 1)
+        pz = tl.load(POS + a64 * 3 + 2)
+        c64 = tl.load(ATOM_CELL + a64).to(tl.int64)
+        write_pos = tl.load(PTR + t64)
+        total_e64 = TOTAL_E.to(tl.int64)
+        offs = tl.arange(0, BLOCK_J)
+        for k in range(27):
+            s0 = tl.load(NB_START + c64 * 27 + k)
+            s1 = tl.load(NB_END + c64 * 27 + k)
+            j = s0
+            while j < s1:
+                idx = j + offs
+                valid = idx < s1
+                idx64 = idx.to(tl.int64)
+                qx = tl.load(POS + idx64 * 3, valid, 0.0)
+                qy = tl.load(POS + idx64 * 3 + 1, valid, 0.0)
+                qz = tl.load(POS + idx64 * 3 + 2, valid, 0.0)
+                dx = qx - px
+                dy = qy - py
+                dz = qz - pz
+                d2 = dx * dx + dy * dy + dz * dz
+                keep = valid & (idx != a) & (d2 <= C2)
+                ki = keep.to(tl.int32)
+                n_hit = tl.sum(ki, axis=0)
+                if n_hit > 0:
+                    local_off = (tl.cumsum(ki, axis=0) - 1).to(tl.int64)
+                    src_orig = tl.load(ORDER + idx64, keep, 0)
+                    pos_out = write_pos + local_off
+                    tl.store(EI + pos_out, src_orig, keep)
+                    tl.store(EI + total_e64 + pos_out, t64, keep)
+                    write_pos += n_hit.to(tl.int64)
+                j += BLOCK_J
+
+    _CELL_KERNELS = (_cell_count, _cell_write)
+    return _CELL_KERNELS
+
+
+def _pair_list_cell(pos: torch.Tensor, cutoff: float) -> torch.Tensor:
+    """O(N) 2-pass Triton spatial cell-list radius graph on CUDA (target-sorted)."""
+    _cell_count, _cell_write = _get_cell_kernels()
+
+    n = pos.shape[0]
+    if n <= 1:
+        return torch.empty((2, 0), dtype=torch.int64, device=pos.device)
+    dev = pos.device
+    c = float(cutoff)
+    pos_f = pos.float().contiguous()
+    origin = pos_f.min(dim=0).values
+    cell_xyz = torch.floor((pos_f - origin) / c).to(torch.int64)
+    dims = cell_xyz.max(dim=0).values + 1
+    sy = int(dims[2].item()) + 2
+    sx = (int(dims[1].item()) + 2) * sy
+    cell_key = (cell_xyz[:, 0] + 1) * sx + (cell_xyz[:, 1] + 1) * sy + (cell_xyz[:, 2] + 1)
+    order = torch.argsort(cell_key)
+    inv_order = torch.empty(n, dtype=torch.int32, device=dev)
+    inv_order[order] = torch.arange(n, dtype=torch.int32, device=dev)
+    pos_s = pos_f[order].contiguous()
+    key_s = cell_key[order]
+    uniq_keys, counts = torch.unique_consecutive(key_s, return_counts=True)
+    u = int(uniq_keys.numel())
+    cell_end = counts.cumsum(0)
+    cell_start = cell_end - counts
+    atom_cell = torch.repeat_interleave(
+        torch.arange(u, device=dev, dtype=torch.int32), counts
+    ).contiguous()
+    offsets = torch.tensor(
+        [
+            dx * sx + dy * sy + dz
+            for dx in (-1, 0, 1)
+            for dy in (-1, 0, 1)
+            for dz in (-1, 0, 1)
+        ],
+        device=dev,
+        dtype=torch.int64,
+    )
+    nb_keys = uniq_keys[:, None] + offsets[None, :]
+    idx = torch.searchsorted(uniq_keys, nb_keys)
+    idx_safe = idx.clamp(max=u - 1)
+    valid_nb = (idx < u) & (uniq_keys[idx_safe] == nb_keys)
+    zeros = torch.zeros_like(idx_safe)
+    nb_start = torch.where(valid_nb, cell_start[idx_safe], zeros).to(torch.int32).contiguous()
+    nb_end = torch.where(valid_nb, cell_end[idx_safe], zeros).to(torch.int32).contiguous()
+
+    out_counts = torch.empty(n, dtype=torch.int64, device=dev)
+    c2 = c * c
+    _cell_count[(n,)](
+        pos_s, inv_order, atom_cell, nb_start, nb_end, out_counts, n, c2, 64, num_warps=2
+    )
+    ptr = torch.cat((out_counts.new_zeros(1), out_counts.cumsum(0)))
+    total_edges = int(ptr[-1].item())
+    edge_index = torch.empty((2, total_edges), dtype=torch.int64, device=dev)
+    if total_edges > 0:
+        _cell_write[(n,)](
+            pos_s,
+            inv_order,
+            atom_cell,
+            nb_start,
+            nb_end,
+            order.contiguous(),
+            ptr,
+            edge_index,
+            n,
+            total_edges,
+            c2,
+            64,
+            num_warps=2,
+        )
+    return edge_index
+
+
+def pair_list(pos, cutoff=None, rows=1024, *, use_cell_list=None):
     """
     Build the directed Hessian graph without an N x N distance matrix.
 
-    Keep the order of the dense fully connected graph: target-major, then
-    source. With a cutoff, keep pairs with squared distance <= cutoff**2, as
-    the FairChem radius graph does (no neighbor cap).
+    For small systems (or CPU / all-pairs), keeps the order of the dense fully
+    connected graph: target-major, then source. For large CUDA cutoff graphs
+    (``n > 2048`` by default), uses an O(N) 2-pass Triton spatial cell list.
 
     Args:
         pos: (n, 3) coordinates.
         cutoff: Pair cutoff in Angstrom, or None for all pairs.
-        rows: Number of target atoms in one distance block.
+        rows: Number of target atoms in one distance block (dense fallback).
+        use_cell_list: Force (True/False) or auto-select (None) the O(N) CUDA
+            spatial cell list when ``cutoff`` is finite.
 
     Returns:
         (2, E) long tensor of (source, target) indices.
     """
     n = pos.shape[0]
+    if cutoff is not None and pos.is_cuda:
+        auto = n > 2048 if use_cell_list is None else bool(use_cell_list)
+        if auto:
+            return _pair_list_cell(pos, float(cutoff))
     parts = []
     every = torch.arange(n, device=pos.device)
     for begin in range(0, n, rows):
@@ -72,15 +245,35 @@ def roll_angles(head, edges, device):
     return None
 
 
-def rotations(head, vec, dist, gamma=None, cutoff=None):
+def rotations(
+    head,
+    vec,
+    dist,
+    gamma=None,
+    cutoff=None,
+    *,
+    envelope_mode=None,
+):
     """
     Return Wigner matrices; reuse ``gamma`` when the backend accepts it.
+
+    When ``envelope_mode`` is provided and ``head.fused_wigner`` is enabled on
+    CUDA FP32 inputs, evaluates the fused Triton Wigner + envelope kernel in one
+    pass; otherwise returns un-enveloped Wigner matrices.
     """
     backbone = head.backbone
-    if getattr(head, "fused_wigner", False):
+    if (
+        envelope_mode is not None
+        and getattr(head, "fused_wigner", False)
+        and vec.is_cuda
+        and vec.dtype == torch.float32
+        and not vec.requires_grad
+    ):
         from fairchem.core.frozen_hip.wigner import frozen_wigner
 
-        return frozen_wigner(head, vec, dist, gamma=gamma, cutoff=cutoff)
+        return frozen_wigner(
+            head, vec, dist, gamma=gamma, cutoff=cutoff, envelope_mode=envelope_mode
+        )
     if gamma is not None and backbone.use_quaternion_wigner:
         from fairchem.core.models.uma.common.quaternion.wigner_d_hybrid import (
             axis_angle_wigner_hybrid,
@@ -115,12 +308,24 @@ def edge_features(
     """
     vec = data.pos[edge_index[0]] - data.pos[edge_index[1]]
     dist = vec.norm(dim=-1)
-    fused = getattr(head, "fused_wigner", False) and not use_invr_envelope
+    fused = (
+        getattr(head, "fused_wigner", False)
+        and vec.is_cuda
+        and vec.dtype == torch.float32
+        and not vec.requires_grad
+    )
     scale = head.cutoff_hessian if cutoff_scale is None else float(cutoff_scale)
     if fused:
         from fairchem.core.frozen_hip.wigner import frozen_wigner
 
-        wigner, wigner_inv = frozen_wigner(head, vec, dist, gamma=gamma, cutoff=scale)
+        env_mode = (
+            getattr(head, "readout_radial_mode", "inverse_distance")
+            if use_invr_envelope
+            else "polynomial"
+        )
+        wigner, wigner_inv = frozen_wigner(
+            head, vec, dist, gamma=gamma, cutoff=scale, envelope_mode=env_mode
+        )
     else:
         wigner, wigner_inv = rotations(head, vec, dist, gamma, cutoff=scale)
     backbone = head.backbone
@@ -147,7 +352,10 @@ def edge_features(
             else:
                 envelope = inverse_r3_envelope(
                     dist, getattr(head, "readout_envelope_scale", 6.0)
-                ).reshape(-1, 1, 1)
+                )
+                if scale < 100.0:
+                    envelope = envelope * (dist < scale).to(envelope.dtype)
+                envelope = envelope.reshape(-1, 1, 1)
         else:
             envelope = backbone.envelope((dist / scale).clamp(max=1.0)).reshape(
                 -1, 1, 1
@@ -213,6 +421,27 @@ def _clamped_charge(charge, charge_clamp):
 
 
 def _run_message_blocks(head, data, emb, msg_edges, gamma_msg, chunk_edges, charge_clamp=None):
+    if getattr(head, "fast_inference", False) and data.pos.is_cuda:
+        from fairchem.core.frozen_hip.fast_head import fast_run_message_blocks_chunked
+
+        x = fast_run_message_blocks_chunked(
+            head,
+            data,
+            emb,
+            msg_edges,
+            gamma_msg,
+            chunk_edges=chunk_edges,
+            charge_clamp=charge_clamp,
+        )
+        node_irreps = head.node_projection(
+            get_l_component_range(x, l_min=0, l_max=2)
+        ).squeeze(-1)
+        basis = head.cartesian_wigner_3j_basis.to(
+            device=node_irreps.device, dtype=node_irreps.dtype
+        )
+        node_blocks = irreps_to_cartesian_matrix(node_irreps, basis)
+        return x, node_blocks, basis
+
     n = data.pos.shape[0]
     total = msg_edges.shape[1]
     x = emb["node_embedding"].clone()
@@ -336,7 +565,9 @@ def predict(
         edge_index = pair_list(data.pos, cutoff)
     total = edge_index.shape[1]
     starts = range(0, total, chunk_edges)
-    gamma = roll_angles(head, total, data.pos.device)
+    use_fast_ro = getattr(head, "fast_inference", False) and data.pos.is_cuda
+    # Avoid O(E) upfront roll-angle allocation on large chunked fast runs.
+    gamma = None if (use_fast_ro and total > 2 * chunk_edges) else roll_angles(head, total, data.pos.device)
 
     eff_msg_cutoff = (
         msg_cutoff
@@ -345,10 +576,10 @@ def predict(
     )
     if msg_edge_index is not None:
         msg_edges = msg_edge_index
-        gamma_msg = roll_angles(head, msg_edges.shape[1], data.pos.device)
+        gamma_msg = None if (use_fast_ro and msg_edges.shape[1] > 2 * chunk_edges) else roll_angles(head, msg_edges.shape[1], data.pos.device)
     elif eff_msg_cutoff is not None and eff_msg_cutoff != cutoff:
         msg_edges = pair_list(data.pos, eff_msg_cutoff)
-        gamma_msg = roll_angles(head, msg_edges.shape[1], data.pos.device)
+        gamma_msg = None if (use_fast_ro and msg_edges.shape[1] > 2 * chunk_edges) else roll_angles(head, msg_edges.shape[1], data.pos.device)
     else:
         msg_edges = edge_index
         gamma_msg = gamma
@@ -372,19 +603,40 @@ def predict(
     x, node_blocks, basis = _run_message_blocks(
         head, data, emb, msg_edges, gamma_msg, chunk_edges, charge_clamp=charge_clamp
     )
+    del msg_edges, gamma_msg, msg_edge_index
+
+    if use_fast_ro:
+        from fairchem.core.frozen_hip.fast_head import fast_readout_blocks_chunk
+
+        numbers_ro = data.get("atomic_numbers_full", data.atomic_numbers).long()
 
     if output_format == "blocks":
         blocks = node_blocks.new_empty((total, 3, 3))
         row_sum = (
             torch.zeros((n, 3, 3), device=x.device, dtype=torch.float64) if asr else None
         )
-        for begin, (edges, *f) in zip(starts, chunks()):
-            part = _readout_chunk(head, x, basis, n, edges, *f)
-            blocks[begin : begin + edges.shape[1]] = part
-            if row_sum is not None:
-                part64 = part.double()
-                row_sum.index_add_(0, edges[0], part64)
-                row_sum.index_add_(0, edges[1], part64.transpose(-1, -2))
+        if use_fast_ro:
+            for begin in starts:
+                edges = edge_index[:, begin : begin + chunk_edges]
+                roll = None if gamma is None else gamma[begin : begin + chunk_edges]
+                part = fast_readout_blocks_chunk(head, x, data.pos, numbers_ro, edges, roll)
+                blocks[begin : begin + edges.shape[1]] = part
+                if row_sum is not None:
+                    part64 = part.double()
+                    row_sum.index_add_(0, edges[0], part64)
+                    row_sum.index_add_(0, edges[1], part64.transpose(-1, -2))
+                    del part64
+                del part, edges, roll
+        else:
+            for begin, (edges, *f) in zip(starts, chunks()):
+                part = _readout_chunk(head, x, basis, n, edges, *f)
+                blocks[begin : begin + edges.shape[1]] = part
+                if row_sum is not None:
+                    part64 = part.double()
+                    row_sum.index_add_(0, edges[0], part64)
+                    row_sum.index_add_(0, edges[1], part64.transpose(-1, -2))
+                    del part64
+                del part, edges, f
         if row_sum is not None:
             # Diagonal assembly uses N + N.T, so N = -0.5 * row_sum yields H_ii = -row_sum.
             node_blocks = (-0.5 * row_sum).to(dtype=node_blocks.dtype)
@@ -397,23 +649,44 @@ def predict(
     row_sum = (
         torch.zeros((n, 3, 3), device=x.device, dtype=torch.float64) if asr else None
     )
-    for edges, *f in chunks():
-        blocks = _readout_chunk(head, x, basis, n, edges, *f)
-        s = edges[0].view(-1, 1, 1)
-        t = edges[1].view(-1, 1, 1)
-        hessian.index_add_(
-            0, ((s * 3 + ci) * width + t * 3 + cj).reshape(-1), blocks.reshape(-1)
-        )
-        hessian.index_add_(
-            0,
-            ((t * 3 + ci) * width + s * 3 + cj).reshape(-1),
-            blocks.transpose(-1, -2).reshape(-1),
-        )
-        if row_sum is not None:
-            b64 = blocks.double()
-            row_sum.index_add_(0, edges[0], b64)
-            row_sum.index_add_(0, edges[1], b64.transpose(-1, -2))
-        del blocks, f
+    if use_fast_ro:
+        for begin in starts:
+            edges = edge_index[:, begin : begin + chunk_edges]
+            roll = None if gamma is None else gamma[begin : begin + chunk_edges]
+            blocks = fast_readout_blocks_chunk(head, x, data.pos, numbers_ro, edges, roll)
+            s = edges[0].view(-1, 1, 1)
+            t = edges[1].view(-1, 1, 1)
+            hessian.index_add_(
+                0, ((s * 3 + ci) * width + t * 3 + cj).reshape(-1), blocks.reshape(-1)
+            )
+            hessian.index_add_(
+                0,
+                ((t * 3 + ci) * width + s * 3 + cj).reshape(-1),
+                blocks.transpose(-1, -2).reshape(-1),
+            )
+            if row_sum is not None:
+                b64 = blocks.double()
+                row_sum.index_add_(0, edges[0], b64)
+                row_sum.index_add_(0, edges[1], b64.transpose(-1, -2))
+            del blocks
+    else:
+        for edges, *f in chunks():
+            blocks = _readout_chunk(head, x, basis, n, edges, *f)
+            s = edges[0].view(-1, 1, 1)
+            t = edges[1].view(-1, 1, 1)
+            hessian.index_add_(
+                0, ((s * 3 + ci) * width + t * 3 + cj).reshape(-1), blocks.reshape(-1)
+            )
+            hessian.index_add_(
+                0,
+                ((t * 3 + ci) * width + s * 3 + cj).reshape(-1),
+                blocks.transpose(-1, -2).reshape(-1),
+            )
+            if row_sum is not None:
+                b64 = blocks.double()
+                row_sum.index_add_(0, edges[0], b64)
+                row_sum.index_add_(0, edges[1], b64.transpose(-1, -2))
+            del blocks, f
     hessian = hessian.view(n, 3, n, 3)
     ids = torch.arange(n, device=x.device)
     if row_sum is not None:
@@ -507,13 +780,22 @@ def predict_hvp(
         "inverse_distance",
         "tapered_inverse_distance",
     )
+    use_fast_ro = getattr(head, "fast_inference", False) and data.pos.is_cuda
+    if use_fast_ro:
+        from fairchem.core.frozen_hip.fast_head import fast_readout_blocks_chunk
+
+        numbers_ro = data.get("atomic_numbers_full", data.atomic_numbers).long()
     for begin in range(0, total, chunk_edges):
         edges = edge_index[:, begin : begin + chunk_edges]
         roll = None if gamma is None else gamma[begin : begin + chunk_edges]
-        x_edge, wigner, wigner_inv = edge_features(
-            head, data, edges, roll, use_invr_envelope=use_invr_readout
-        )
-        blocks = _readout_chunk(head, x, basis, n, edges, x_edge, wigner, wigner_inv).double()
+        if use_fast_ro:
+            blocks = fast_readout_blocks_chunk(head, x, data.pos, numbers_ro, edges, roll).double()
+        else:
+            x_edge, wigner, wigner_inv = edge_features(
+                head, data, edges, roll, use_invr_envelope=use_invr_readout
+            )
+            blocks = _readout_chunk(head, x, basis, n, edges, x_edge, wigner, wigner_inv).double()
+            del x_edge, wigner, wigner_inv
         s, t = edges[0], edges[1]
         if asr:
             dv_st = (v[t] - v[s])[..., None]
@@ -522,5 +804,5 @@ def predict_hvp(
         else:
             hv.index_add_(0, s, (blocks @ v[t, :, None]).squeeze(-1))
             hv.index_add_(0, t, (blocks.transpose(1, 2) @ v[s, :, None]).squeeze(-1))
-        del x_edge, wigner, wigner_inv, blocks
+        del blocks
     return hv

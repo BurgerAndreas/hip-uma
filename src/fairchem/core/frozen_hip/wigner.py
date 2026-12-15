@@ -45,7 +45,20 @@ def _power(x, exponent):
 
 @triton.jit
 def _rotation(
-    V, DIST, GAMMA, POWERS, COEFF, W, INV, E, CUTOFF: tl.constexpr, BM: tl.constexpr
+    V,
+    DIST,
+    GAMMA,
+    POWERS,
+    COEFF,
+    W,
+    INV,
+    E,
+    CUTOFF: tl.constexpr,
+    BM: tl.constexpr,
+    ENV_MODE: tl.constexpr = 0,
+    ENV_SCALE: tl.constexpr = 6.0,
+    TAPER_FRAC: tl.constexpr = 0.8,
+    TRUNCATE_CUTOFF: tl.constexpr = False,
 ):
     edge = tl.program_id(0) * BM + tl.arange(0, BM)
     valid = edge < E
@@ -100,10 +113,23 @@ def _rotation(
         0,
     )
     l2 = tl.dot(basis, coefficients, input_precision="tf32x3")
-    distance = tl.load(DIST + edge, valid, 0) / CUTOFF
-    d2 = distance * distance
-    envelope = 1 + d2 * d2 * distance * (-21 + distance * (35 - 15 * distance))
-    envelope = tl.where(distance < 1, envelope, 0)
+    dist = tl.load(DIST + edge, valid, 0)
+    if ENV_MODE == 0:
+        distance = dist / CUTOFF
+        d2 = distance * distance
+        envelope = 1 + d2 * d2 * distance * (-21 + distance * (35 - 15 * distance))
+        envelope = tl.where(distance < 1, envelope, 0.0)
+    else:
+        s2 = ENV_SCALE * ENV_SCALE
+        ratio = s2 / (dist * dist + s2)
+        envelope = ratio * tl.sqrt(ratio)
+        if ENV_MODE == 2:
+            if TAPER_FRAC < 1.0 and CUTOFF > 0.0:
+                r_on = TAPER_FRAC * CUTOFF
+                u = tl.minimum(1.0, tl.maximum(0.0, (dist - r_on) / (CUTOFF - r_on)))
+                envelope = envelope * (0.5 * (1.0 + tl.cos(3.141592653589793 * u)))
+        elif TRUNCATE_CUTOFF:
+            envelope = tl.where(dist < CUTOFF, envelope, 0.0)
     full = tl.arange(0, 128)
     rr, cc = full // 9, full % 9
     populated = ((rr >= 1) & (rr < 4) & (cc >= 1) & (cc < 4)) | ((rr >= 4) & (cc >= 4))
@@ -152,6 +178,10 @@ def rotations(
     powers: torch.Tensor,
     coefficients: torch.Tensor,
     cutoff: float,
+    envelope_mode: int = 0,
+    envelope_scale: float = 6.0,
+    taper_fraction: float = 0.8,
+    truncate_cutoff: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     n = v.shape[0]
     w = v.new_empty((n, 9, 9))
@@ -168,6 +198,10 @@ def rotations(
             n,
             cutoff,
             64,
+            envelope_mode,
+            envelope_scale,
+            taper_fraction,
+            truncate_cutoff,
             num_warps=4,
         )
     return w, inverse
@@ -267,10 +301,43 @@ def enable_fused_wigner(head, enabled=True):
     head.fused_wigner = enabled
 
 
-def frozen_wigner(head, vectors, distances, gamma=None, cutoff=None):
+_ENVELOPE_MODE_IDS = {
+    "polynomial": 0,
+    "gaussian": 0,
+    "inverse_distance": 1,
+    "tapered_inverse_distance": 2,
+}
+
+
+def frozen_wigner(
+    head,
+    vectors,
+    distances,
+    gamma=None,
+    cutoff=None,
+    *,
+    envelope_mode="polynomial",
+    envelope_scale=None,
+    taper_fraction=None,
+):
     """Use FP32 geometry and retain the original random roll distribution."""
     if vectors.requires_grad or vectors.dtype != torch.float32:
         raise ValueError("Fused geometry requires frozen FP32 coordinates")
+    if envelope_mode not in _ENVELOPE_MODE_IDS:
+        raise ValueError(f"Unsupported fused Wigner envelope_mode: {envelope_mode}")
+    mode_id = _ENVELOPE_MODE_IDS[envelope_mode]
+    eff_cutoff = float(head.cutoff_hessian if cutoff is None else cutoff)
+    eff_scale = float(
+        getattr(head, "readout_envelope_scale", 6.0)
+        if envelope_scale is None
+        else envelope_scale
+    )
+    eff_taper = float(
+        getattr(head, "readout_taper_fraction", 0.8)
+        if taper_fraction is None
+        else taper_fraction
+    )
+    truncate_cutoff = mode_id == 1 and eff_cutoff < 100.0
     if gamma is None:
         gamma = torch.rand(len(vectors), device=vectors.device) * (2 * torch.pi)
     return rotations(
@@ -279,5 +346,9 @@ def frozen_wigner(head, vectors, distances, gamma=None, cutoff=None):
         gamma,
         head.hip_wigner_powers,
         head.hip_wigner_coefficients,
-        float(head.cutoff_hessian if cutoff is None else cutoff),
+        eff_cutoff,
+        mode_id,
+        eff_scale,
+        eff_taper,
+        truncate_cutoff,
     )
