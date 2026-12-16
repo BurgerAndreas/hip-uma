@@ -39,9 +39,32 @@ HIP_HEAD_DEFAULTS = dict(
 )
 
 PRESET_CONFIGS: dict[str, dict] = {
+    "default": dict(
+        use_extrap=True,
+        extrap_min_fmax=0.15,
+        use_rfo_filter=False,
+        use_diag_outlier_reg=False,
+        use_rescue_passes=False,
+        use_adaptive_cap=False,
+        fast_cutoff=6.0,
+        mid_cutoff=6.0,
+        mid_frms_thresh=-1.0,
+        base_max_step=0.20,
+        ceil_max_step=0.65,
+        cal_max_step=None,
+        extrap_d1_ratio=0.52,
+        max_extrap_alpha=3.5,
+        krylov_m_fast=110,
+        krylov_m_mid=110,
+        polish_lam_floor=0.05,
+    ),
     "rfo_wolfe": dict(
         use_extrap=True,
+        extrap_min_fmax=0.0,
         use_rfo_filter=True,
+        use_diag_outlier_reg=True,
+        use_rescue_passes=True,
+        use_adaptive_cap=True,
         rfo_pos_mult=0.55,
         rfo_pos_floor=0.020,
         rfo_neg_mult=1.80,
@@ -57,7 +80,11 @@ PRESET_CONFIGS: dict[str, dict] = {
     ),
     "knm": dict(
         use_extrap=False,
+        extrap_min_fmax=0.0,
         use_rfo_filter=False,
+        use_diag_outlier_reg=True,
+        use_rescue_passes=True,
+        use_adaptive_cap=False,
         base_max_step=0.20,
         ceil_max_step=0.20,
         cal_max_step=None,
@@ -1000,7 +1027,7 @@ def optimize_hip_lbfgs(
     eval_sparse_hessian: Callable[..., tuple[SparseBlockHessian, dict]],
     pos0: np.ndarray,
     *,
-    preset: str = "rfo_wolfe",
+    preset: str = "default",
     fmax_tol: float = 0.02,
     switch_fmax: float = 3.0,
     switch_frms: float = 0.35,
@@ -1024,8 +1051,10 @@ def optimize_hip_lbfgs(
         eval_ef: Callable ``(pos_Nx3) -> (energy_eV, forces_Nx3)``.
         eval_sparse_hessian: Callable ``(pos_Nx3, cutoff=float) -> (SparseBlockHessian, info)``.
         pos0: Initial Cartesian coordinates ``(N, 3)`` in Angstrom.
-        preset: ``"rfo_wolfe"`` (default, Asymmetric RFO + Strong-Wolfe forward expansion)
-            or ``"knm"`` (Symmetric Krylov Newton-Marquardt).
+        preset: ``"default"`` (simplified fixed-6 A sparsification, symmetric KNM filter,
+            fixed m=110 Lanczos, 1-step Strong-Wolfe forward expansion), ``"rfo_wolfe"``
+            (adds diagonal outlier regularization, asymmetric RFO, and 6->9 A polish),
+            or ``"knm"`` (symmetric KNM without forward expansion).
         fmax_tol: Force convergence threshold (eV/A).
         project_rigid_modes: Project out 6 rigid translations/rotations (set False for pinned/external potentials).
         max_wall_s: Wall-clock cap in seconds.
@@ -1036,7 +1065,14 @@ def optimize_hip_lbfgs(
     cfg = {**PRESET_CONFIGS[preset], **overrides}
 
     use_extrap = bool(cfg["use_extrap"])
+    extrap_min_fmax = float(cfg.get("extrap_min_fmax", 0.0))
     use_rfo_filter = bool(cfg["use_rfo_filter"])
+    use_diag_outlier_reg = bool(cfg.get("use_diag_outlier_reg", True))
+    use_rescue_passes = bool(cfg.get("use_rescue_passes", True))
+    use_adaptive_cap = bool(cfg.get("use_adaptive_cap", True))
+    fast_cutoff = float(cfg.get("fast_cutoff", fast_cutoff))
+    mid_cutoff = float(cfg.get("mid_cutoff", mid_cutoff))
+    polish_lam_floor = float(cfg.get("polish_lam_floor", polish_lam_floor))
     rfo_pos_mult = float(cfg.get("rfo_pos_mult", 0.55))
     rfo_pos_floor = float(cfg.get("rfo_pos_floor", 0.020))
     rfo_neg_mult = float(cfg.get("rfo_neg_mult", 1.80))
@@ -1217,19 +1253,20 @@ def optimize_hip_lbfgs(
                     else:
                         lo = mid
 
-        over = n_ref > (1.15 * cal_cap)
-        n_over = int(over.sum().item())
-        if 0 < n_over <= max(30, int(0.15 * n_atoms)):
-            f_norms = torch.linalg.norm(
-                torch.from_numpy(f).to(device=dev, dtype=torch.float64), dim=1
-            )
-            loc = torch.zeros(n_atoms, device=dev, dtype=torch.float64)
-            boost = torch.maximum(
-                f_norms / (0.8 * cal_cap),
-                (n_ref / cal_cap - 1.0) * max(best_lam * 2.0, 1.5),
-            )
-            loc[over] = boost[over].clamp(min=0.5, max=60.0)
-            local_shift = loc
+        if use_diag_outlier_reg:
+            over = n_ref > (1.15 * cal_cap)
+            n_over = int(over.sum().item())
+            if 0 < n_over <= max(30, int(0.15 * n_atoms)):
+                f_norms = torch.linalg.norm(
+                    torch.from_numpy(f).to(device=dev, dtype=torch.float64), dim=1
+                )
+                loc = torch.zeros(n_atoms, device=dev, dtype=torch.float64)
+                boost = torch.maximum(
+                    f_norms / (0.8 * cal_cap),
+                    (n_ref / cal_cap - 1.0) * max(best_lam * 2.0, 1.5),
+                )
+                loc[over] = boost[over].clamp(min=0.5, max=60.0)
+                local_shift = loc
 
         lam_cycle = best_lam
         fm_at_lam = fm
@@ -1321,49 +1358,51 @@ def optimize_hip_lbfgs(
         m_disp = float(norms.max())
 
         step_loc = None
-        for _ in range(2):
-            if m_disp <= 1.25 * cur_max_step:
-                break
-            q98_cur = float(np.quantile(norms, 0.98))
-            over_mask = norms > (1.15 * cur_max_step)
-            n_ov = int(over_mask.sum())
-            if not (q98_cur < 0.85 * cur_max_step and 0 < n_ov <= max(45, int(0.05 * n_atoms))):
-                break
-            dev = sp_H.device
-            if step_loc is None:
-                step_loc = (
-                    local_shift.clone()
-                    if local_shift is not None
-                    else torch.zeros(n_atoms, device=dev, dtype=torch.float64)
+        if use_rescue_passes:
+            for _ in range(2):
+                if m_disp <= 1.25 * cur_max_step:
+                    break
+                q98_cur = float(np.quantile(norms, 0.98))
+                over_mask = norms > (1.15 * cur_max_step)
+                n_ov = int(over_mask.sum())
+                if not (q98_cur < 0.85 * cur_max_step and 0 < n_ov <= max(45, int(0.05 * n_atoms))):
+                    break
+                dev = sp_H.device
+                if step_loc is None:
+                    step_loc = (
+                        local_shift.clone()
+                        if local_shift is not None
+                        else torch.zeros(n_atoms, device=dev, dtype=torch.float64)
+                    )
+                ov_idx = torch.from_numpy(np.nonzero(over_mask)[0]).to(device=dev, dtype=torch.long)
+                f_ov = torch.from_numpy(np.linalg.norm(f[over_mask], axis=1)).to(
+                    device=dev, dtype=torch.float64
                 )
-            ov_idx = torch.from_numpy(np.nonzero(over_mask)[0]).to(device=dev, dtype=torch.long)
-            f_ov = torch.from_numpy(np.linalg.norm(f[over_mask], axis=1)).to(
-                device=dev, dtype=torch.float64
-            )
-            n_ov_t = torch.from_numpy(norms[over_mask]).to(device=dev, dtype=torch.float64)
-            add_b = torch.maximum(
-                f_ov / (0.85 * cur_max_step),
-                (n_ov_t / cur_max_step - 1.0) * max(lam_cycle * 3.0, 2.5),
-            ).clamp(min=0.8, max=60.0)
-            step_loc[ov_idx] = torch.maximum(step_loc[ov_idx], add_b)
-            online_damp_triggers += 1
-            p = two_loop_direction(loc_override=step_loc)
-            dpos = p.reshape(n_atoms, 3)
-            norms = np.linalg.norm(dpos, axis=1)
-            m_disp = float(norms.max())
+                n_ov_t = torch.from_numpy(norms[over_mask]).to(device=dev, dtype=torch.float64)
+                add_b = torch.maximum(
+                    f_ov / (0.85 * cur_max_step),
+                    (n_ov_t / cur_max_step - 1.0) * max(lam_cycle * 3.0, 2.5),
+                ).clamp(min=0.8, max=60.0)
+                step_loc[ov_idx] = torch.maximum(step_loc[ov_idx], add_b)
+                online_damp_triggers += 1
+                p = two_loop_direction(loc_override=step_loc)
+                dpos = p.reshape(n_atoms, 3)
+                norms = np.linalg.norm(dpos, axis=1)
+                m_disp = float(norms.max())
 
         hit_cap = False
         if m_disp > cur_max_step and m_disp > 0.0:
             dpos = dpos * (cur_max_step / m_disp)
             hit_cap = True
 
+        allow_extrap = use_extrap and (fm > extrap_min_fmax)
         e_new, f_new, dpos_acc, alpha_used, n_ls, accepted, d1_ratio = _wolfe_extrap_line_search(
             eval_ef,
             pos,
             e,
             f,
             dpos,
-            extrap_d1_ratio=extrap_d1_ratio if use_extrap else 10.0,
+            extrap_d1_ratio=extrap_d1_ratio if allow_extrap else 10.0,
             max_extrap_alpha=max_extrap_alpha,
             max_extrap_atom_disp=ceil_max_step,
             max_trials=5,
@@ -1403,7 +1442,7 @@ def optimize_hip_lbfgs(
         else:
             bt_streak = 0
             poor_steps_since_refresh = max(poor_steps_since_refresh - 1, 0)
-            if use_extrap:
+            if use_adaptive_cap and use_extrap:
                 grow_thr = 0.35 if cal_max_step is not None else 0.45
                 grow_fac = 1.45 if cal_max_step is not None else 1.35
                 if alpha_used > 1.05 or (hit_cap and d1_ratio >= grow_thr):
