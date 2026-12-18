@@ -41,11 +41,58 @@ HIP_HEAD_DEFAULTS = dict(
 PRESET_CONFIGS: dict[str, dict] = {
     "default": dict(
         use_extrap=True,
+        extrap_min_fmax=0.0,
+        use_rfo_filter=True,
+        use_diag_outlier_reg=True,
+        use_rescue_passes=True,
+        use_adaptive_cap=True,
+        use_explosion_guard=True,
+        rfo_pos_mult=0.55,
+        rfo_pos_floor=0.020,
+        rfo_neg_mult=1.80,
+        rfo_neg_floor=0.10,
+        fast_cutoff=6.0,
+        mid_cutoff=9.0,
+        base_max_step=0.20,
+        ceil_max_step=0.80,
+        cal_max_step=0.22,
+        extrap_d1_ratio=0.52,
+        max_extrap_alpha=3.8,
+        mid_frms_thresh=0.10,
+        krylov_m_fast=110,
+        krylov_m_mid=200,
+    ),
+    "rfo_wolfe": dict(
+        use_extrap=True,
+        extrap_min_fmax=0.0,
+        use_rfo_filter=True,
+        use_diag_outlier_reg=True,
+        use_rescue_passes=True,
+        use_adaptive_cap=True,
+        use_explosion_guard=True,
+        rfo_pos_mult=0.55,
+        rfo_pos_floor=0.020,
+        rfo_neg_mult=1.80,
+        rfo_neg_floor=0.10,
+        fast_cutoff=6.0,
+        mid_cutoff=9.0,
+        base_max_step=0.20,
+        ceil_max_step=0.80,
+        cal_max_step=0.22,
+        extrap_d1_ratio=0.52,
+        max_extrap_alpha=3.8,
+        mid_frms_thresh=0.10,
+        krylov_m_fast=110,
+        krylov_m_mid=200,
+    ),
+    "simple": dict(
+        use_extrap=True,
         extrap_min_fmax=0.15,
         use_rfo_filter=False,
         use_diag_outlier_reg=False,
         use_rescue_passes=False,
         use_adaptive_cap=False,
+        use_explosion_guard=False,
         fast_cutoff=6.0,
         mid_cutoff=6.0,
         mid_frms_thresh=-1.0,
@@ -58,26 +105,6 @@ PRESET_CONFIGS: dict[str, dict] = {
         krylov_m_mid=110,
         polish_lam_floor=0.05,
     ),
-    "rfo_wolfe": dict(
-        use_extrap=True,
-        extrap_min_fmax=0.0,
-        use_rfo_filter=True,
-        use_diag_outlier_reg=True,
-        use_rescue_passes=True,
-        use_adaptive_cap=True,
-        rfo_pos_mult=0.55,
-        rfo_pos_floor=0.020,
-        rfo_neg_mult=1.80,
-        rfo_neg_floor=0.10,
-        base_max_step=0.20,
-        ceil_max_step=0.80,
-        cal_max_step=0.22,
-        extrap_d1_ratio=0.52,
-        max_extrap_alpha=3.8,
-        mid_frms_thresh=0.10,
-        krylov_m_fast=110,
-        krylov_m_mid=200,
-    ),
     "knm": dict(
         use_extrap=False,
         extrap_min_fmax=0.0,
@@ -85,6 +112,7 @@ PRESET_CONFIGS: dict[str, dict] = {
         use_diag_outlier_reg=True,
         use_rescue_passes=True,
         use_adaptive_cap=False,
+        use_explosion_guard=False,
         base_max_step=0.20,
         ceil_max_step=0.20,
         cal_max_step=None,
@@ -510,7 +538,7 @@ class SharedUMAHIPBackend:
         charge: int,
         spin: int,
         *,
-        readout_cutoff: float = 9.0,
+        readout_cutoff: float = 6.0,
         msg_cutoff: float | None = None,
         chunk_edges: int = 65536,
         csr_fp32: bool | None = None,
@@ -572,10 +600,15 @@ class SharedUMAHIPBackend:
         t_bb = perf_counter() - t0
 
         t1 = perf_counter()
+        head_msg_cut = getattr(self.head, "message_cutoff_hessian", None)
         eff_msg = (
             msg_cutoff
             if msg_cutoff is not None
-            else getattr(self.head, "message_cutoff_hessian", None)
+            else (
+                min(float(readout_cutoff), float(head_msg_cut))
+                if head_msg_cut is not None
+                else float(readout_cutoff)
+            )
         )
         edge_index, blocks, node_blocks = chunked.predict(
             self.head,
@@ -716,6 +749,7 @@ def _wolfe_extrap_line_search(
     max_extrap_atom_disp: float = 0.80,
     max_trials: int = 5,
     e_noise: float = 1e-5,
+    use_explosion_guard: bool = False,
 ) -> tuple[float, np.ndarray, np.ndarray, float, int, bool, float]:
     """Cubic Hermite backtracking + Strong-Wolfe curvature-guided forward expansion."""
     g0 = -f.reshape(-1)
@@ -724,6 +758,8 @@ def _wolfe_extrap_line_search(
     if d0 >= 0.0:
         return e, f, np.zeros_like(dpos), 0.0, 0, False, 1.0
 
+    fm0 = float(np.linalg.norm(f, axis=1).max())
+    fm_explosion = max(4.0 * fm0, 32.0) if use_explosion_guard else float("inf")
     f_l2_0 = float(np.linalg.norm(g0))
     m_disp = float(np.linalg.norm(dpos, axis=1).max())
     n_evals = 0
@@ -731,11 +767,13 @@ def _wolfe_extrap_line_search(
 
     e1, f1 = eval_ef(pos + dpos)
     n_evals += 1
+    fm1 = float(np.linalg.norm(f1, axis=1).max())
+    clash1 = fm1 > fm_explosion
     g1 = -f1.reshape(-1)
     d1 = float(np.dot(g1, p))
     ratio = d1 / d0 if d0 < -1e-16 else 0.0
 
-    if e1 <= e + c1 * d0 + e_noise:
+    if (not clash1) and (e1 <= e + c1 * d0 + e_noise):
         best_e, best_f, best_alpha = e1, f1, 1.0
         if ratio >= extrap_d1_ratio and m_disp > 1e-6 and (e - e1) > 5.0 * e_noise:
             a_quad = (1.0 / max(1.0 - ratio, 0.12)) * 0.85
@@ -744,7 +782,8 @@ def _wolfe_extrap_line_search(
             if a_try >= 1.35:
                 e2, f2 = eval_ef(pos + a_try * dpos)
                 n_evals += 1
-                if e2 < e1 - e_noise:
+                fm2 = float(np.linalg.norm(f2, axis=1).max())
+                if e2 < e1 - e_noise and fm2 <= fm_explosion:
                     g2 = -f2.reshape(-1)
                     d2 = float(np.dot(g2, p))
                     return (
@@ -759,19 +798,22 @@ def _wolfe_extrap_line_search(
         return e1, f1, dpos, 1.0, n_evals, True, ratio
 
     if (
-        abs(e1 - e) <= 3.0 * e_noise
+        (not clash1)
+        and abs(e1 - e) <= 3.0 * e_noise
         and float(np.linalg.norm(g1)) < 0.995 * f_l2_0
         and d1 > d0
     ):
         return e1, f1, dpos, 1.0, n_evals, True, ratio
 
-    alpha = _cubic_step(1.0, e, d0, e1, d1)
+    alpha = 0.45 if clash1 else _cubic_step(1.0, e, d0, e1, d1)
     for _ in range(max_trials - 1):
         e_try, f_try = eval_ef(pos + alpha * dpos)
         n_evals += 1
-        if e_try < best_e:
+        fm_t = float(np.linalg.norm(f_try, axis=1).max())
+        clash_t = fm_t > fm_explosion
+        if (not clash_t) and e_try < best_e:
             best_e, best_f, best_alpha = e_try, f_try, alpha
-        if e_try <= e + c1 * alpha * d0 + e_noise:
+        if (not clash_t) and e_try <= e + c1 * alpha * d0 + e_noise:
             g_t = -f_try.reshape(-1)
             d_t = float(np.dot(g_t, p))
             return (
@@ -786,7 +828,8 @@ def _wolfe_extrap_line_search(
         g_t = -f_try.reshape(-1)
         d_t = float(np.dot(g_t, p))
         if (
-            abs(e_try - e) <= 3.0 * e_noise
+            (not clash_t)
+            and abs(e_try - e) <= 3.0 * e_noise
             and float(np.linalg.norm(g_t)) < 0.995 * f_l2_0
             and d_t > d0
         ):
@@ -799,7 +842,7 @@ def _wolfe_extrap_line_search(
                 True,
                 (d_t / d0 if d0 < -1e-16 else 0.0),
             )
-        alpha = _cubic_step(alpha, e, d0, e_try, d_t)
+        alpha = (0.45 * alpha) if clash_t else _cubic_step(alpha, e, d0, e_try, d_t)
 
     if best_alpha > 0.0 and best_e <= e + e_noise:
         return best_e, best_f, best_alpha * dpos, best_alpha, n_evals, True, 0.0
@@ -1070,6 +1113,7 @@ def optimize_hip_lbfgs(
     use_diag_outlier_reg = bool(cfg.get("use_diag_outlier_reg", True))
     use_rescue_passes = bool(cfg.get("use_rescue_passes", True))
     use_adaptive_cap = bool(cfg.get("use_adaptive_cap", True))
+    use_explosion_guard = bool(cfg.get("use_explosion_guard", False))
     fast_cutoff = float(cfg.get("fast_cutoff", fast_cutoff))
     mid_cutoff = float(cfg.get("mid_cutoff", mid_cutoff))
     polish_lam_floor = float(cfg.get("polish_lam_floor", polish_lam_floor))
@@ -1407,6 +1451,7 @@ def optimize_hip_lbfgs(
             max_extrap_atom_disp=ceil_max_step,
             max_trials=5,
             e_noise=e_noise,
+            use_explosion_guard=use_explosion_guard,
         )
         n_ef += n_ls
         if alpha_used > 1.05:

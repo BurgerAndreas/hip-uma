@@ -53,7 +53,7 @@ def test_sparse_block_hessian_asr_and_matvec(csr_fp32: bool) -> None:
     assert float(torch.max(torch.abs(hv - expected))) < tol
 
 
-@pytest.mark.parametrize("preset", ["default", "rfo_wolfe", "knm"])
+@pytest.mark.parametrize("preset", ["default", "rfo_wolfe", "simple", "knm"])
 def test_optimize_hip_lbfgs_converges_on_ill_conditioned_spring_network(preset: str) -> None:
     """Verify both presets converge rapidly on an ill-conditioned harmonic + quartic network."""
     rng = np.random.default_rng(42)
