@@ -35,7 +35,6 @@ learned energy.
 | Model | Energy MAE (eV) | Force MAE (eV/Å) | Hessian MAE (eV/Å²) | Hessian RMSE (eV/Å²) |
 |---|---:|---:|---:|---:|
 | HIP-UMA (predicted Hessian) | 0.138652 | 0.024973 | 0.050384 | 0.263295 |
-| UMA energy/force baseline (autograd Hessian) | TBD | TBD | TBD | TBD |
 
 Download both FAIRChem inference checkpoints:
 
