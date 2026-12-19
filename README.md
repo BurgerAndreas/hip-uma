@@ -26,7 +26,7 @@ Both checkpoints store `head_message_cutoff = 12.0` Å and `head_readout_cutoff 
 pip install -e packages/fairchem-core
 ```
 
-The frozen `uma-s-1p2` backbone downloads from Hugging Face once you have access to [`facebook/UMA`](https://huggingface.co/facebook/UMA) and run `hf auth login`. To use a local backbone file instead, pass `uma_path="/path/to/uma-s-1p2.pt"` or set `HIP_UMA_BACKBONE_PATH`. For CUDA environments with PyTorch and CuPy in a local `.venv`, see `setup_cuda.sh`.
+The frozen `uma-s-1p2` backbone downloads from Hugging Face once you have access to [`facebook/UMA`](https://huggingface.co/facebook/UMA) and run `hf auth login`. To use a local backbone file instead, pass `uma_path="/path/to/uma-s-1p2.pt"` or set `HIP_UMA_BACKBONE_PATH`.
 
 ## Usage Examples
 

@@ -10,7 +10,7 @@ HIP Hessian head on wB97M-D4/def2-TZVPD reference Hessians with:
   - Periodic dev evaluation using mass-weighted Eckart Relative Frobenius error
 
 Checkpoints saved to --out (best.pt, last.pt, ema_last.pt) use the standard
-HIP-UMA format directly loadable by ``HIPUMAPredictor`` and ``SharedUMAHIPBackend``.
+HIP-UMA format directly loadable by ``HIPUMAPredictor``.
 """
 
 from __future__ import annotations
