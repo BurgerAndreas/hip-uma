@@ -8,10 +8,10 @@ Computing molecular Hessians from foundation interatomic potentials by automatic
 
 Both checkpoints store `head_message_cutoff = 12.0` Å and `head_readout_cutoff = 20.0` Å in their metadata.
 
-| Model | Intended use | Training | Hugging Face path | SHA-256 |
-|---|---|---|---|---|
-| **HIP-UMA-DFT** *(Default)* | General chemistry, frequencies, and DFT-grade curvature | 2M OMol25 autograd steps, then ωB97M-D4/def2-TZVPD fine-tuning | `hip-uma/omol25/hip-uma-dft/checkpoint.pt` | `2bc501b00e5fd707eb30080e60e29937610364fac242fac3b3fb0f46417682c8` |
-| **HIP-UMA** | Fast surrogate matching UMA-S-1.2 autograd Hessians | 2M OMol25 autograd steps | `hip-uma/omol25/hip-uma/checkpoint.pt` | `f78916e2812d538f0756805720362cad02422bffb5a30900930b16dd035e08ab` |
+| Model | Intended use | Training | Hugging Face path | 
+|---|---|---|---|
+| **HIP-UMA-DFT** *(Default)* | General chemistry, frequencies, and DFT-grade curvature | 2M OMol25 autograd steps, then ωB97M-D4/def2-TZVPD fine-tuning | `hip-uma/omol25/hip-uma-dft/checkpoint.pt` | 
+| **HIP-UMA** | Fast surrogate matching UMA-S-1.2 autograd Hessians | 2M OMol25 autograd steps | `hip-uma/omol25/hip-uma/checkpoint.pt` | 
 
 ### Datasets on Hugging Face
 
@@ -146,7 +146,7 @@ pytest tests/core/models/uma/ -c packages/fairchem-core/pyproject.toml -m "not g
 
 ## Legacy Checkpoints and Branch History
 
-Earlier HORM-T1x checkpoints (`hip-uma/hip-uma-hessian.pt`, `hip-uma/hip-uma-energy-force.pt`) and the full development history remain available on tag [`v0.1.0`](https://github.com/BurgerAndreas/hip-uma/tree/v0.1.0) and the [`architecture-size-charge`](https://github.com/BurgerAndreas/hip-uma/tree/architecture-size-charge) branch.
+Earlier HORM-T1x checkpoints (`hip-uma/hip-uma-hessian.pt`, `hip-uma/hip-uma-energy-force.pt`) remain available on tag [`v0.1.0`](https://github.com/BurgerAndreas/hip-uma/tree/v0.1.0) and the [`architecture-size-charge`](https://github.com/BurgerAndreas/hip-uma/tree/architecture-size-charge) branch.
 
 ## Acknowledgements and License
 
