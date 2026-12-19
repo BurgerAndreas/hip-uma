@@ -12,7 +12,7 @@ Both checkpoints store `head_message_cutoff = 12.0` Å and `head_readout_cutoff 
 
 | Model | Description | Hugging Face path | SHA-256 |
 |---|---|---|---|
-| **HIP-UMA-DFT** *(Recommended default)* | 2M OMol25 autograd distilled + $\omega$B97M-D4/def2-TZVPD DFT fine-tuned | `hip-uma/omol25/hip-uma-dft/checkpoint.pt` | `2bc501b00e5fd707eb30080e60e29937610364fac242fac3b3fb0f46417682c8` |
+| **HIP-UMA-DFT** *(Recommended default)* | 2M OMol25 autograd distilled + ωB97M-D4/def2-TZVPD DFT fine-tuned | `hip-uma/omol25/hip-uma-dft/checkpoint.pt` | `2bc501b00e5fd707eb30080e60e29937610364fac242fac3b3fb0f46417682c8` |
 | **HIP-UMA** | 2M OMol25 UMA-S-1.2 autograd Hessian surrogate (no DFT fine-tuning) | `hip-uma/omol25/hip-uma/checkpoint.pt` | `f78916e2812d538f0756805720362cad02422bffb5a30900930b16dd035e08ab` |
 
 ### Datasets & Benchmarks
@@ -20,9 +20,9 @@ Both checkpoints store `head_message_cutoff = 12.0` Å and `head_readout_cutoff 
 - **[`andreasburger/HIP-UMA-OMol25`](https://huggingface.co/datasets/andreasburger/HIP-UMA-OMol25):**
   - `packed/` — 10.8M OMol25 UMA-S-1.2 autograd Hessian distillation shards
   - `validation_200k/` — 200k OMol25 autograd Hessian validation set (`val200k`)
-  - `dft_validation/` & `training_additions/` — $\omega$B97M-D4/def2-TZVPD DFT reference Hessians
+  - `dft_validation/` & `training_additions/` — ωB97M-D4/def2-TZVPD DFT reference Hessians
   - `evaluation/` — DFT accuracy, finite-difference, large-system observable, physical curvature, and reaction-search probes
-- **[`andreasburger/Hessians-LoT`](https://huggingface.co/datasets/andreasburger/Hessians-LoT):** Multi-level-of-theory Hessian benchmark (DFT, UMA, xTB vs $\omega$B97M-D4/def2-QZVPPD).
+- **[`andreasburger/Hessians-LoT`](https://huggingface.co/datasets/andreasburger/Hessians-LoT):** Multi-level-of-theory Hessian benchmark (DFT, UMA, xTB vs ωB97M-D4/def2-QZVPPD).
 
 ## Installation
 
@@ -30,7 +30,7 @@ Both checkpoints store `head_message_cutoff = 12.0` Å and `head_readout_cutoff 
 pip install -e packages/fairchem-core
 ```
 
-For CUDA cluster environments where PyTorch/CuPy wheels live in a local `.venv`, see `setup_cuda.sh`.
+The frozen `uma-s-1p2` backbone is loaded automatically via Hugging Face (requires access to [`facebook/UMA`](https://huggingface.co/facebook/UMA) and `hf auth login`), or pass `uma_path="/path/to/uma-s-1p2.pt"` / set `HIP_UMA_BACKBONE_PATH` to use a local file. For CUDA environments where PyTorch/CuPy wheels live in a local `.venv`, see `setup_cuda.sh`.
 
 ## Usage Examples
 
@@ -100,12 +100,12 @@ The canonical 2M-step OMol25 distillation configuration is in [`configs/frozen_h
 
 ```bash
 python -m fairchem.core.frozen_hip.train \
-  --data-root /path/to/staged_omol25_packed \
+  --data /path/to/staged_omol25_packed \
   --output /path/to/run_dir \
   --steps 2000000
 ```
 
-For bounded SLURM allocations, see `scripts/train_frozen_hip_segment.sh` and the dataset staging helpers in `tools/` (`download_verified_snapshot.py`, `stage_frozen_hip_release.py`, `prepare_frozen_hip_release.py`, `cache_packed_hip_features.py`, `convert_frozen_hip_cache.py`, `build_hdf5_validation_manifest.py`).
+For bounded SLURM allocations, see `scripts/train_frozen_hip_segment.sh` and the dataset staging helpers in `tools/`.
 
 ### Evaluate on 200k Autograd Hessians (`val200k`)
 
@@ -114,13 +114,13 @@ Stage `validation_200k/` from [`andreasburger/HIP-UMA-OMol25`](https://huggingfa
 ```bash
 python -m fairchem.core.frozen_hip.train \
   --eval-only \
-  --data-root /path/to/staged_omol25 \
+  --data /path/to/staged_omol25 \
   --output /path/to/run_dir_with_latest_pt
 ```
 
 ### Fine-Tune HIP-UMA on DFT Hessians
 
-Fine-tunes the HIP head on $\omega$B97M-D4/def2-TZVPD DFT Hessians while keeping UMA-S-1.2 frozen (with optional OMol25 autograd replay and L2-SP anchoring; defaults in [`configs/frozen_hip/hip_uma_omol25_dft_finetune.json`](configs/frozen_hip/hip_uma_omol25_dft_finetune.json)):
+Fine-tunes the HIP head on ωB97M-D4/def2-TZVPD DFT Hessians while keeping UMA-S-1.2 frozen (with optional OMol25 autograd replay and L2-SP anchoring; defaults in [`configs/frozen_hip/hip_uma_omol25_dft_finetune.json`](configs/frozen_hip/hip_uma_omol25_dft_finetune.json)):
 
 ```bash
 python tools/finetune_dft.py \
@@ -152,7 +152,7 @@ pytest tests/core/models/uma/ -c packages/fairchem-core/pyproject.toml -m "not g
 
 ## Legacy HORM-T1x Checkpoints & Branch History
 
-Earlier HORM-T1x checkpoints (`hip-uma/hip-uma-hessian.pt`, `hip-uma/hip-uma-energy-force.pt`) and full development history are preserved on tag [`v0.1.0`](../../tree/v0.1.0) and the [`architecture-size-charge`](../../tree/architecture-size-charge) branch.
+Earlier HORM-T1x checkpoints (`hip-uma/hip-uma-hessian.pt`, `hip-uma/hip-uma-energy-force.pt`) and full development history are preserved on tag [`v0.1.0`](https://github.com/BurgerAndreas/hip-uma/tree/v0.1.0) and the [`architecture-size-charge`](https://github.com/BurgerAndreas/hip-uma/tree/architecture-size-charge) branch.
 
 ## Acknowledgements & License
 
