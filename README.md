@@ -150,4 +150,4 @@ Earlier HORM-T1x checkpoints (`hip-uma/hip-uma-hessian.pt`, `hip-uma/hip-uma-ene
 
 ## Acknowledgements and License
 
-Built on [FAIRChem (`fairchem-core`)](https://github.com/facebookresearch/fairchem) by Meta FAIR Chemistry and released under the MIT License. See [LICENSE.md](LICENSE.md) for details.
+Built on [FAIRChem (`fairchem-core`)](https://github.com/facebookresearch/fairchem) by Meta FAIR Chemistry. The `hip-uma` code is released under the MIT License (see [LICENSE.md](LICENSE.md)), while the frozen UMA-S-1.2 backbone weights remain subject to Meta's [`facebook/UMA`](https://huggingface.co/facebook/UMA) model license.
