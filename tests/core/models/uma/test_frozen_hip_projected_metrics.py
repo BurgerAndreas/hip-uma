@@ -54,6 +54,7 @@ def test_unequal_mass_spring_has_analytical_errors_and_one_vibrational_mode():
         (
             eig_error.new_tensor(1.0),
             eig_error,
+            eig_error.new_tensor(0.1),
             matrix_mae,
             eig_error / 6,
             eig_error.new_tensor(1.0),
@@ -83,6 +84,7 @@ def test_metrics_match_independent_full_cartesian_projector_and_existing_modes(l
     projector = torch.eye(9, dtype=torch.float64) - g @ torch.linalg.pinv(g)
     inverse = masses.rsqrt().repeat_interleave(3)
     error = projector @ (inverse[:, None] * (p - h) * inverse[None, :]) @ projector
+    target_proj = projector @ (inverse[:, None] * h * inverse[None, :]) @ projector
     pe, pv = eckart_projected_modes(p.flatten(), pos, z)
     te, tv = eckart_projected_modes(h.flatten(), pos, z)
     assert te.numel() == (4 if linear else 3)
@@ -91,12 +93,13 @@ def test_metrics_match_independent_full_cartesian_projector_and_existing_modes(l
         (
             (pv[:, 0] @ tv[:, 0]).abs(),
             (pe - te).abs().mean(),
+            error.square().sum().sqrt() / target_proj.square().sum().sqrt(),
             error.abs().mean(),
             error.square().mean().sqrt(),
         )
     )
     result = mass_weighted_eckart_totals(p, h, pos, z, [3])
-    torch.testing.assert_close(result[:4], expected, atol=1e-10, rtol=1e-10)
+    torch.testing.assert_close(result[:5], expected, atol=1e-10, rtol=1e-10)
 
 
 def test_rigid_translation_and_rotation_perturbations_do_not_contribute():
@@ -112,7 +115,7 @@ def test_rigid_translation_and_rotation_perturbations_do_not_contribute():
     torch.testing.assert_close(
         result[0], result.new_tensor(1.0), atol=1e-11, rtol=1e-11
     )
-    torch.testing.assert_close(result[1:4], result.new_zeros(3), atol=1e-11, rtol=0)
+    torch.testing.assert_close(result[1:5], result.new_zeros(4), atol=1e-11, rtol=0)
 
 
 def test_geometry_means_and_partitioned_totals_have_equal_weights():
@@ -144,12 +147,14 @@ def test_identity_and_rigid_only_geometry_have_explicit_counts():
     assert result.dtype == torch.float64
     assert not result.requires_grad
     torch.testing.assert_close(
-        result[:4], result.new_tensor([1.0, 0.0, 0.0, 0.0]), atol=1e-12, rtol=0
+        result[:5], result.new_tensor([1.0, 0.0, 0.0, 0.0, 0.0]), atol=1e-12, rtol=0
     )
     mono = mass_weighted_eckart_totals(
         torch.eye(3), torch.eye(3), torch.zeros(1, 3), torch.tensor([1]), [1]
     )
-    torch.testing.assert_close(mono, mono.new_tensor([0.0, 0.0, 0.0, 0.0, 0.0, 1.0]))
+    torch.testing.assert_close(
+        mono, mono.new_tensor([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+    )
     mixed = projected_metric_record(result + mono, 2)
     assert mixed["mass_weighted_eckart_samples"] == 1
     assert mixed["mass_weighted_eckart_samples_without_modes"] == 1
@@ -158,9 +163,9 @@ def test_identity_and_rigid_only_geometry_have_explicit_counts():
 @pytest.mark.parametrize(
     "totals, count",
     [
-        ([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], 2),
-        ([float("nan"), 0.0, 0.0, 0.0, 1.0, 0.0], 1),
-        ([0.0, 0.0, 0.0, 0.0, 0.0, 1.0], 1),
+        ([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], 2),
+        ([float("nan"), 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], 1),
+        ([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], 1),
     ],
 )
 def test_records_reject_invalid_coverage_or_nonfinite_metrics(totals, count):

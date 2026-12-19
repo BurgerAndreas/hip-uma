@@ -22,10 +22,13 @@ def eckart_projected_modes(
     hessian_flat: torch.Tensor,
     pos: torch.Tensor,
     atomic_numbers: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    *,
+    return_projected: bool = False,
+) -> tuple[torch.Tensor, ...]:
     n_atoms = pos.shape[0]
     if n_atoms == 0:
-        return hessian_flat.new_empty(0), hessian_flat.new_empty(0, 0)
+        empty = (hessian_flat.new_empty(0), hessian_flat.new_empty(0, 0))
+        return (*empty, hessian_flat.new_empty(0, 0)) if return_projected else empty
 
     hessian = hessian_flat.view(n_atoms * 3, n_atoms * 3)
     hessian = 0.5 * (hessian + hessian.T)
@@ -64,11 +67,15 @@ def eckart_projected_modes(
         rank = int((singular_values > tol).sum().item())
     vibrational_basis = u[:, rank:]
     if vibrational_basis.shape[1] == 0:
-        return hessian_flat.new_empty(0), hessian_flat.new_empty(n_atoms * 3, 0)
+        empty = (hessian_flat.new_empty(0), hessian_flat.new_empty(n_atoms * 3, 0))
+        return (*empty, hessian_flat.new_empty(0, 0)) if return_projected else empty
 
     projected_hessian = vibrational_basis.T @ mass_weighted_hessian @ vibrational_basis
+    projected_hessian = 0.5 * (projected_hessian + projected_hessian.T)
     eigvals, eigvecs_projected = torch.linalg.eigh(projected_hessian)
     eigvecs = vibrational_basis @ eigvecs_projected
+    if return_projected:
+        return eigvals, eigvecs, projected_hessian
     return eigvals, eigvecs
 
 
@@ -102,11 +109,11 @@ def hessian_eckart_metric(
         atomic_numbers = target["atomic_numbers"][node_start:node_stop].to(
             device=pred.device
         )
-        pred_eigvals, pred_eigvecs = eckart_projected_modes(
-            pred[start:stop], pos, atomic_numbers
+        pred_eigvals, pred_eigvecs, pred_proj = eckart_projected_modes(
+            pred[start:stop], pos, atomic_numbers, return_projected=True
         )
-        target_eigvals, target_eigvecs = eckart_projected_modes(
-            target_tensor[start:stop], pos, atomic_numbers
+        target_eigvals, target_eigvecs, target_proj = eckart_projected_modes(
+            target_tensor[start:stop], pos, atomic_numbers, return_projected=True
         )
         n_modes = min(pred_eigvals.numel(), target_eigvals.numel())
         if mode == "eigval_mae":
@@ -114,6 +121,13 @@ def hessian_eckart_metric(
                 values.append(
                     (pred_eigvals[:n_modes] - target_eigvals[:n_modes]).abs().mean()
                 )
+        elif mode == "rel_frob":
+            if n_modes > 0:
+                ref_frob = target_proj.square().sum().sqrt()
+                if bool(ref_frob > 0):
+                    values.append(
+                        (pred_proj - target_proj).square().sum().sqrt() / ref_frob
+                    )
         elif mode == "eigvec_cos":
             assert eigvec_idx is not None
             if n_modes > eigvec_idx:

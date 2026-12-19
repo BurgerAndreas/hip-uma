@@ -1280,6 +1280,7 @@ def main():
                 print(json.dumps(row), flush=True)
             return
         from fairchem.core.frozen_hip.metrics import (
+            PROJECTED_METRIC_NAMES,
             mass_weighted_eckart_totals,
             projected_metric_record,
         )
@@ -1295,7 +1296,7 @@ def main():
             pair_budget=196608,
         )
         val = torch.zeros(4, device=device, dtype=torch.float64)
-        projected = torch.zeros(6, device=device, dtype=torch.float64)
+        projected = torch.zeros(len(PROJECTED_METRIC_NAMES) + 2, device=device, dtype=torch.float64)
         seen = []
         structure_rows = []
         with torch.no_grad():
@@ -1365,10 +1366,7 @@ def main():
                     (
                         "sample_id",
                         "natoms",
-                        "mass_weighted_eckart_abs_cos_v1",
-                        "mass_weighted_eckart_eigenvalue_mae",
-                        "mass_weighted_eckart_hessian_mae",
-                        "mass_weighted_eckart_hessian_rmse",
+                        *PROJECTED_METRIC_NAMES,
                         "low3_overlap",
                         "prediction_negative_count",
                         "target_negative_count",

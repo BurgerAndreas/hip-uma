@@ -163,6 +163,14 @@ def hessian_rmse(
     return _hessian_entry_metric(prediction, target, key, mode="rmse")
 
 
+def hessian_eckart_relative_frobenius(
+    prediction: dict[str, torch.Tensor],
+    target: dict[str, torch.Tensor],
+    key: Hashable = NONE_SLICE,
+) -> Metrics:
+    return hessian_eckart_metric(prediction, target, key, mode="rel_frob")
+
+
 def hessian_eckart_eigenvalue_mae(
     prediction: dict[str, torch.Tensor],
     target: dict[str, torch.Tensor],

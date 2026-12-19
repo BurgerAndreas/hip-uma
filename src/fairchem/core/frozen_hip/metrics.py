@@ -17,6 +17,7 @@ from ase.data import atomic_masses
 PROJECTED_METRIC_NAMES = (
     "mass_weighted_eckart_abs_cos_v1",
     "mass_weighted_eckart_eigenvalue_mae",
+    "mass_weighted_eckart_relative_frobenius",
     "mass_weighted_eckart_hessian_mae",
     "mass_weighted_eckart_hessian_rmse",
 )
@@ -64,7 +65,7 @@ def mass_weighted_eckart_totals(prediction, target, positions, numbers, sizes, *
         torch.isfinite(positions).all()
     ):
         raise ValueError("Projected metrics require finite positions and masses")
-    totals = torch.zeros(6, device=device, dtype=torch.float64)
+    totals = torch.zeros(len(PROJECTED_METRIC_NAMES) + 2, device=device, dtype=torch.float64)
     values = []
     rows = []
     axes = torch.eye(3, device=device, dtype=torch.float64)
@@ -95,7 +96,7 @@ def mass_weighted_eckart_totals(prediction, target, positions, numbers, sizes, *
         rank = int((singular > tolerance).sum().item())
         q = u[:, rank:]
         if not q.shape[1]:
-            rows.append([float("nan")] * 7)
+            rows.append([float("nan")] * (len(PROJECTED_METRIC_NAMES) + 3))
             continue
         inverse_mass = mass.rsqrt().repeat_interleave(3)
 
@@ -104,10 +105,17 @@ def mass_weighted_eckart_totals(prediction, target, positions, numbers, sizes, *
         p_eigenvalues, p_vectors = torch.linalg.eigh(p_reduced)
         t_eigenvalues, t_vectors = torch.linalg.eigh(t_reduced)
         error = q @ (p_reduced - t_reduced) @ q.T
+        t_frob = t_reduced.square().sum().sqrt()
+        rel_frob = (
+            (p_reduced - t_reduced).square().sum().sqrt() / t_frob.clamp_min(1e-12)
+            if bool(t_frob > 0)
+            else error.new_tensor(0.0)
+        )
         value = torch.stack(
                 (
                     torch.dot(p_vectors[:, 0], t_vectors[:, 0]).abs().clamp(0, 1),
                     (p_eigenvalues - t_eigenvalues).abs().mean(),
+                    rel_frob,
                     error.abs().mean(),
                     error.square().mean().sqrt(),
                 )
@@ -117,26 +125,28 @@ def mass_weighted_eckart_totals(prediction, target, positions, numbers, sizes, *
             k = min(3, q.shape[1])
             overlap = (p_vectors[:, :k].T @ t_vectors[:, :k]).square().sum() / k
             rows.append(torch.cat((value, overlap[None], (p_eigenvalues < 0).sum()[None], (t_eigenvalues < 0).sum()[None])).cpu().tolist())
+    n_metrics = len(PROJECTED_METRIC_NAMES)
     if values:
-        totals[:4] = torch.stack(values).sum(0)
-    totals[4] = len(values)
-    totals[5] = len(sizes) - len(values)
+        totals[:n_metrics] = torch.stack(values).sum(0)
+    totals[n_metrics] = len(values)
+    totals[n_metrics + 1] = len(sizes) - len(values)
     return (totals, rows) if per_structure else totals
 
 
 def projected_metric_record(totals, expected_samples):
     """Normalize geometry sums after distributed reduction and verify coverage."""
+    n_metrics = len(PROJECTED_METRIC_NAMES)
     values = totals.detach().cpu().tolist()
-    if len(values) != 6 or not all(math.isfinite(v) for v in values):
-        raise ValueError("Projected metric totals must contain six finite values")
-    count, empty = values[4:]
+    if len(values) != n_metrics + 2 or not all(math.isfinite(v) for v in values):
+        raise ValueError(f"Projected metric totals must contain {n_metrics + 2} finite values")
+    count, empty = values[n_metrics:]
     if count + empty != expected_samples or count != int(count) or empty != int(empty):
         raise ValueError("Projected metric coverage differs from the evaluation cohort")
     if count <= 0 or empty < 0:
         raise ValueError("Projected metrics require at least one vibrational geometry")
     record = {
         name: value / count
-        for name, value in zip(PROJECTED_METRIC_NAMES, values[:4], strict=True)
+        for name, value in zip(PROJECTED_METRIC_NAMES, values[:n_metrics], strict=True)
     }
     record.update(
         mass_weighted_eckart_samples=int(count),

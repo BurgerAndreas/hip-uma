@@ -29,6 +29,7 @@ FIELDS = [
     "natoms",
     "energy_abs_error",
     "forces_mae",
+    "hessian_relative_frobenius",
     "hessian_mae",
     "hessian_mse",
     "seconds",
@@ -93,8 +94,9 @@ def summarize(
     rows: list[dict[str, str]], args: argparse.Namespace, elapsed_seconds: float
 ) -> dict[str, object]:
     means = {}
-    for key in ("energy_abs_error", "forces_mae", "hessian_mae", "hessian_mse"):
-        means[key] = sum(float(row[key]) for row in rows) / len(rows)
+    for key in ("energy_abs_error", "forces_mae", "hessian_relative_frobenius", "hessian_mae", "hessian_mse"):
+        vals = [float(row[key]) for row in rows if key in row and math.isfinite(float(row[key]))]
+        means[key] = sum(vals) / len(vals) if vals else float("nan")
     return {
         "checkpoint": str(args.checkpoint),
         "dataset": str(args.dataset),
@@ -104,6 +106,7 @@ def summarize(
         "weights": "model" if args.no_ema else "ema",
         "energy_mae_eV": means["energy_abs_error"],
         "forces_mae_eV_per_A": means["forces_mae"],
+        "hessian_relative_frobenius": means["hessian_relative_frobenius"],
         "hessian_mae_eV_per_A2": means["hessian_mae"],
         "hessian_rmse_eV_per_A2": math.sqrt(means["hessian_mse"]),
         "elapsed_seconds_this_invocation": elapsed_seconds,
@@ -204,12 +207,19 @@ def main() -> None:
             energy_error = (energy - batch.energy.reshape(-1)).abs().mean()
             force_error = (forces - batch.forces).abs().mean()
             hessian_delta = hessian - batch.hessian
+            ref_frob = batch.hessian.double().square().sum().sqrt().item()
+            rel_frob = (
+                hessian_delta.double().square().sum().sqrt().item() / ref_frob
+                if ref_frob > 0.0
+                else float("nan")
+            )
 
             row = {
                 "sample_index": sample_index,
                 "natoms": int(batch.natoms.item()),
                 "energy_abs_error": energy_error.item(),
                 "forces_mae": force_error.item(),
+                "hessian_relative_frobenius": rel_frob,
                 "hessian_mae": hessian_delta.abs().mean().item(),
                 "hessian_mse": hessian_delta.square().mean().item(),
                 "seconds": time.perf_counter() - sample_start,
