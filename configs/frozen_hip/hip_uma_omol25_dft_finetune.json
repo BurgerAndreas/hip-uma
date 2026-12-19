@@ -1,0 +1,17 @@
+{
+  "steps": 1000,
+  "lr": 5e-05,
+  "min_lr_ratio": 0.1,
+  "warmup": 100,
+  "weight_decay": 0.0,
+  "grad_clip": 1.0,
+  "l2sp": 0.0001,
+  "replay_weight": 0.25,
+  "dft_size_power": 0.5,
+  "ema": 0.995,
+  "max_atoms": 512,
+  "max_batch": 16,
+  "eval_every": 125,
+  "log_every": 25,
+  "seed": 7
+}
