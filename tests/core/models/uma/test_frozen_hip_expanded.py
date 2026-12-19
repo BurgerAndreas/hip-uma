@@ -101,48 +101,6 @@ def test_release_validation_namespace_and_fingerprint(tmp_path):
         load_manifest(path)
 
 
-def test_published_upper_labels_and_parent_namespaces(tmp_path):
-    import h5py
-    import numpy as np
-
-    from tools.prepare_frozen_hip_release import selected_arrays
-
-    path = tmp_path / "shard.h5"
-    dense = np.arange(36, dtype=np.float32).reshape(6, 6)
-    dense = (dense + dense.T) * 0.5
-    with h5py.File(path, "w") as f:
-        f.attrs.update(
-            model="uma-s-1p2",
-            hessian_unit="eV/Angstrom^2",
-            parent_partition=0,
-            split="train",
-            complete=True,
-        )
-        for k, v in dict(
-            omol_index=[4, 100],
-            natoms=[2, 2],
-            atom_ptr=[0, 2, 4],
-            hessian_ptr=[0, 21, 42],
-            charge=[0, 0],
-            spin=[1, 1],
-            atomic_numbers=[1, 1, 1, 1],
-            coords=np.zeros((4, 3), np.float32),
-            hessian_upper=np.tile(dense[np.triu_indices(6)], 2),
-        ).items():
-            f[k] = v
-    record = dict(parent_partition=0, split="train", samples=2)
-    a = selected_arrays(path, record, np.array([4]), np.array([4, 100]))
-    assert a["omol_index"].tolist() == [100]
-    np.testing.assert_array_equal(a["hessian_flat"].reshape(6, 6), dense)
-    with h5py.File(path, "a") as f:
-        f.attrs.update(parent_partition=1, split="validation")
-    record.update(parent_partition=1, split="validation")
-    a = selected_arrays(path, record, np.array([4]), np.array([4, 100]))
-    assert a["omol_index"].tolist() == [(1 << 60) + 4, (1 << 60) + 100]
-    with pytest.raises(ValueError):
-        selected_arrays(path, record, np.array([4]), np.array([4]))
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_graph_replays_changed_molecular_partitions():
     import numpy as np

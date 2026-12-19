@@ -99,7 +99,7 @@ python -m fairchem.core.frozen_hip.train \
   --steps 2000000
 ```
 
-For bounded SLURM allocations, see `scripts/train_frozen_hip_segment.sh` and the dataset staging scripts in `tools/`.
+To download verified Hugging Face shards, see `tools/download_verified_snapshot.py`.
 
 ### Evaluation on 200k Autograd Hessians
 
@@ -128,7 +128,7 @@ python tools/finetune_dft.py \
 
 ### Evaluation on DFT Reference Hessians
 
-`tools/eval_dft.py` computes the mass-weighted Eckart-projected eigenvalue MAE, lowest-eigenvector cosine similarity, and relative Frobenius error, along with Hessian MAE, RMSE, and low-3 subspace overlap.
+`tools/eval_dft.py` evaluates by default on `ref_ok` structures in the reasonable-chemistry subset (`|Q| <= 2 + N/50`, `2S + 1 <= 6`, and `fmax <= 10 eV/A` when forces are present; pass `--filter ref-ok` or `--filter all` to widen). It computes the mass-weighted Eckart-projected eigenvalue MAE, lowest-eigenvector cosine similarity, and relative Frobenius error, along with Hessian MAE, RMSE, and low-3 subspace overlap.
 
 ```bash
 python tools/eval_dft.py \

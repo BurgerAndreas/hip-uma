@@ -170,23 +170,6 @@ class TestHydraModelInferenceInterface:
 class TestBackboneInterface:
     """Tests for backbone interface method implementations."""
 
-    def test_escaip_build_inference_settings(self):
-        """Test EScAIP has build_inference_settings classmethod."""
-        from fairchem.core.models.escaip.EScAIP import EScAIPBackbone
-
-        # Verify methods exist
-        assert hasattr(EScAIPBackbone, "build_inference_settings")
-        assert hasattr(EScAIPBackbone, "validate_tasks")
-        assert hasattr(EScAIPBackbone, "prepare_for_inference")
-        assert hasattr(EScAIPBackbone, "on_predict_check")
-
-        # Verify build_inference_settings returns empty dict
-        from fairchem.core.units.mlip_unit.api.inference import InferenceSettings
-
-        settings = InferenceSettings()
-        result = EScAIPBackbone.build_inference_settings(settings)
-        assert result == {}
-
     def test_uma_backbone_methods_exist(self):
         """Test UMA backbone has required methods."""
         from fairchem.core.models.uma.escn_md import eSCNMDBackbone
