@@ -4,14 +4,14 @@ Computing molecular Hessians from foundation interatomic potentials by automatic
 
 ## Checkpoints and Datasets
 
-### Checkpoints ([`andreasburger/hip`](https://huggingface.co/andreasburger/hip/tree/main/hip-uma/omol25))
+### Checkpoints ([`andreasburger/HIP-UMA-OMol25`](https://huggingface.co/datasets/andreasburger/HIP-UMA-OMol25/tree/main/checkpoints))
 
-Both checkpoints store `head_message_cutoff = 12.0` Å and `head_readout_cutoff = 20.0` Å in their metadata.
+Both checkpoints store their graph cutoffs and radial readout settings in checkpoint metadata (`12.0` Å message cutoff, `16.0` Å tapered $1/r$ readout for **HIP-UMA-DFT**, and `20.0` Å $1/r$ readout for **HIP-UMA**).
 
-| Model | Intended use | Training | Hugging Face path | 
-|---|---|---|---|
-| **HIP-UMA-DFT** *(Default)* | General chemistry, frequencies, and DFT-grade curvature | 2M OMol25 autograd steps, then ωB97M-D4/def2-TZVPD fine-tuning | `hip-uma/omol25/hip-uma-dft/checkpoint.pt` | 
-| **HIP-UMA** | Fast surrogate matching UMA-S-1.2 autograd Hessians | 2M OMol25 autograd steps | `hip-uma/omol25/hip-uma/checkpoint.pt` | 
+| Model | Intended use | Training | Hugging Face dataset path | SHA-256 |
+|---|---|---|---|---|
+| **HIP-UMA-DFT** *(Default)* | General chemistry, frequencies, and DFT-grade curvature | OMol25 autograd distillation, then ωB97M-D4/def2-TZVPD fine-tuning | `checkpoints/hip-uma-dft/checkpoint.pt` | `d50d572d6a56e9db0faebd79011cd71fa6c94a028a6c44179f39f49e14bda6fb` |
+| **HIP-UMA** | Fast surrogate matching UMA-S-1.2 autograd Hessians | 2M OMol25 autograd steps | `checkpoints/hip-uma/checkpoint.pt` | `f78916e2812d538f0756805720362cad02422bffb5a30900930b16dd035e08ab` |
 
 ### Datasets on Hugging Face
 
@@ -26,7 +26,7 @@ Both checkpoints store `head_message_cutoff = 12.0` Å and `head_readout_cutoff 
 pip install -e packages/fairchem-core
 ```
 
-The frozen `uma-s-1p2` backbone downloads from Hugging Face once you have access to [`facebook/UMA`](https://huggingface.co/facebook/UMA) and run `hf auth login`. To use a local backbone file instead, pass `uma_path="/path/to/uma-s-1p2.pt"` or set `HIP_UMA_BACKBONE_PATH`.
+The frozen `uma-s-1p2` backbone and HIP checkpoints download from Hugging Face once you have access to [`facebook/UMA`](https://huggingface.co/facebook/UMA) and [`andreasburger/HIP-UMA-OMol25`](https://huggingface.co/datasets/andreasburger/HIP-UMA-OMol25) and run `hf auth login`. To use a local backbone file instead, pass `uma_path="/path/to/uma-s-1p2.pt"` or set `HIP_UMA_BACKBONE_PATH`.
 
 ## Usage Examples
 
@@ -41,8 +41,9 @@ from fairchem.core.frozen_hip.inference import (
 )
 
 ckpt = hf_hub_download(
-    repo_id="andreasburger/hip",
-    filename="hip-uma/omol25/hip-uma-dft/checkpoint.pt",
+    repo_id="andreasburger/HIP-UMA-OMol25",
+    filename="checkpoints/hip-uma-dft/checkpoint.pt",
+    repo_type="dataset",
 )
 predictor = HIPUMAPredictor(ckpt, device="cuda")
 
@@ -146,7 +147,7 @@ pytest tests/core/models/uma/ -c packages/fairchem-core/pyproject.toml -m "not g
 
 ## Legacy Checkpoints and Branch History
 
-Earlier HORM-T1x checkpoints (`hip-uma/hip-uma-hessian.pt`, `hip-uma/hip-uma-energy-force.pt`) remain available on tag [`v0.1.0`](https://github.com/BurgerAndreas/hip-uma/tree/v0.1.0) and the [`architecture-size-charge`](https://github.com/BurgerAndreas/hip-uma/tree/architecture-size-charge) branch.
+Earlier HORM-T1x checkpoints live under `checkpoints/horm-ts1x/` in [`andreasburger/HIP-UMA-OMol25`](https://huggingface.co/datasets/andreasburger/HIP-UMA-OMol25/tree/main/checkpoints/horm-ts1x), with code on tag [`v0.1.0`](https://github.com/BurgerAndreas/hip-uma/tree/v0.1.0) and the [`architecture-size-charge`](https://github.com/BurgerAndreas/hip-uma/tree/architecture-size-charge) branch.
 
 ## Acknowledgements and License
 
